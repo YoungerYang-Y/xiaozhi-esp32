@@ -2,6 +2,8 @@
 """Package HOME girl's artwork and custom phrase, preserving the existing font."""
 
 import argparse
+import csv
+import re
 import io
 import json
 import os
@@ -122,6 +124,25 @@ def compile_bundle(base_assets, profile, source_dir, model_data, max_size=0x8000
     return result
 
 
+def resource_partition_size(config_text):
+    match = re.search(r'^CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="([^"\n]+)"$',
+                      config_text, re.MULTILINE)
+    if not match:
+        raise ValueError("Selected partition table is required to bound HOME resources")
+    table = ROOT / match.group(1)
+    for row in csv.reader(table.read_text(encoding="utf-8").splitlines()):
+        if row and row[0].strip() == "assets" and len(row) >= 5:
+            value = row[4].strip()
+            scale = 1
+            if value[-1:].upper() in {"K", "M"}:
+                scale = 1024 if value[-1].upper() == "K" else 1024 * 1024
+                value = value[:-1]
+            size = int(value, 0) * scale
+            if size > 0:
+                return size
+    raise ValueError("Selected partition table has no valid assets capacity")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-assets", type=Path, default=ROOT / "build/generated_assets.bin")
@@ -135,6 +156,7 @@ def main():
         parser.error("Build the ESP32-S3 HOME variant before generating its resources")
     if args.base_assets.resolve() == args.output.resolve():
         parser.error("Use a separate output; preserve the default resource bundle")
+    max_size = resource_partition_size(config_text)
     profile = json.loads(args.profile.read_text(encoding="utf-8"))
     model_root = ROOT / "managed_components/espressif__esp-sr/model/multinet_model"
     models = [str(model_root / "mn7_cn"), str(model_root / "fst")]
@@ -146,11 +168,11 @@ def main():
         if not model_name:
             raise ValueError("Could not pack the Chinese MultiNet model")
         model_data = (Path(directory) / model_name).read_bytes()
-        result = compile_bundle(args.base_assets, profile, args.profile.parent / "source", model_data)
+        result = compile_bundle(args.base_assets, profile, args.profile.parent / "source", model_data, max_size=max_size)
         temporary = Path(directory) / "assets.bin"
         temporary.write_bytes(result)
         os.replace(temporary, args.output)
-    print(f"HOME assets: {args.output} ({len(result)} / {0x800000} bytes)")
+    print(f"HOME assets: {args.output} ({len(result)} / {max_size} bytes)")
     print("Wake phrase: " + profile["wake_word"]["commands"][0]["text"])
 
 

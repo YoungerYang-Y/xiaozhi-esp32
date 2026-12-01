@@ -49,6 +49,10 @@ if(CONFIG_WAVESHARE_1_85C_HOME_OFFLINE)
     list(APPEND SOURCES "application_home.cc" "home_network_service.cc")
 endif()
 
+if(CONFIG_HOME_LOCAL_LOGS)
+    list(APPEND SOURCES "home_local_log.cc" "home_local_log_store.cc")
+endif()
+
 if(CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS)
     list(APPEND SOURCES "application_alerts.cc")
 endif()

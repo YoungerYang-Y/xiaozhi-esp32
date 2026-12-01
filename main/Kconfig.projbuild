@@ -955,6 +955,15 @@ config WAVESHARE_1_85C_HOME
         Local home variant. Keep fetching service configuration and activation
         information, but skip automatic firmware installation at startup.
 
+config HOME_LOCAL_LOGS
+    bool "Persistent HOME conversation and operation log"
+    depends on WAVESHARE_1_85C_HOME && SPIRAM && ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED
+    default n
+    help
+        Requires the HOME logs partition layout and explicit device migration.
+        Records selected text and operations, never raw microphone audio or
+        authentication packets. USB Serial/JTAG supports HOMELOG EXPORT.
+
 config WAVESHARE_1_85C_HOME_OFFLINE
     bool "Home offline commands and network menu"
     depends on WAVESHARE_1_85C_HOME

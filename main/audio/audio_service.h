@@ -101,6 +101,16 @@ struct AudioServiceCallbacks {
     // Never emitted for local/notify audio.
     std::function<void(uint64_t source_channel_token, uint64_t source_request_id)>
         on_incoming_audio_decoded;
+#if CONFIG_HOME_LOCAL_LOGS
+    // First successful checked codec write for conversation PCM in each playback
+    // generation, outside service locks on the output task. Never local/notify audio.
+    // A driver write already in flight may succeed after cancellation: retain its
+    // original provenance instead of associating it with the current conversation.
+    // This proves codec acceptance, not acoustic playback or full-answer completion.
+    std::function<void(uint64_t source_channel_token, uint64_t log_interaction_id,
+                       uint32_t playback_generation)>
+        on_conversation_output_started;
+#endif
 };
 
 enum AudioTaskType {
@@ -118,6 +128,10 @@ struct AudioTask {
     uint32_t capture_generation = 0;
     uint32_t local_sound_generation = 0;
     uint32_t playback_generation = 0;
+#if CONFIG_HOME_LOCAL_LOGS
+    uint64_t source_channel_token = 0;
+    uint64_t log_interaction_id = 0;
+#endif
 };
 
 // Keep local producer ownership out of the transport-neutral packet contract.

@@ -21,6 +21,10 @@ struct AudioStreamPacket {
     uint64_t source_channel_token = 0;
     // Consumer-owned request identity captured with the received packet.
     uint64_t source_request_id = 0;
+#if CONFIG_HOME_LOCAL_LOGS
+    // Device-local log provenance, independent of consumable health requests.
+    uint64_t log_interaction_id = 0;
+#endif
     std::vector<uint8_t> payload;
 };
 

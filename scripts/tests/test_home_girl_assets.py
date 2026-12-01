@@ -21,6 +21,14 @@ spec.loader.exec_module(builder)
 
 
 class HomeGirlAssetsTest(unittest.TestCase):
+    def test_partition_capacity_follows_selected_layout(self):
+        self.assertEqual(builder.resource_partition_size(
+            'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/home/16m-logs.csv"'), 0x700000)
+        self.assertEqual(builder.resource_partition_size(
+            'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/v2/16m.csv"'), 0x800000)
+        with self.assertRaises(ValueError):
+            builder.resource_partition_size("")
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)

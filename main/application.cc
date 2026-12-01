@@ -11,6 +11,11 @@
 #include "system_info.h"
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
+#if CONFIG_HOME_LOCAL_LOGS
+#include "home_local_log.h"
+#include <esp_system.h>
+#include <esp_crc.h>
+#endif
 
 #include <driver/gpio.h>
 #include <esp_log.h>
@@ -74,11 +79,22 @@ bool Application::SetDeviceState(DeviceState state) {
         waiting_turn_.fetch_add(1);
     }
 #endif
+#if CONFIG_HOME_LOCAL_LOGS
+    if (previous != state) {
+        HomeLocalLog::GetInstance().Record("state", "application", ConversationIntentSequence(),
+            std::to_string(previous) + "->" + std::to_string(state));
+    }
+#endif
     return true;
 }
 
 void Application::Initialize() {
     auto& board = Board::GetInstance();
+#if CONFIG_HOME_LOCAL_LOGS
+    HomeLocalLog::GetInstance().Start();
+    HomeLocalLog::GetInstance().Record("boot", "system", 0,
+        SystemInfo::GetUserAgent() + " reset=" + std::to_string(esp_reset_reason()));
+#endif
     SetDeviceState(kDeviceStateStarting);
 
     // Setup the display
@@ -134,8 +150,19 @@ void Application::Initialize() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_VAD_CHANGE);
     };
     callbacks.on_playback_drained = [this]() {
+#if CONFIG_HOME_LOCAL_LOGS
+        // Queue drained is a separate fact from server TTS completion.
+        HomeLocalLog::GetInstance().Record("playback_queue_drained", "audio", 0);
+#endif
         xEventGroupSetBits(event_group_, MAIN_EVENT_PLAYBACK_DRAINED);
     };
+#if CONFIG_HOME_LOCAL_LOGS
+    callbacks.on_conversation_output_started = [](uint64_t token, uint64_t interaction,
+                                                  uint32_t generation) {
+        HomeLocalLog::GetInstance().Record("playback_output_started", "audio", interaction,
+            "channel=" + std::to_string(token) + " generation=" + std::to_string(generation));
+    };
+#endif
     callbacks.on_playback_progress = [this](uint32_t playback_id, uint32_t media_position_ms) {
         notify_player_.OnPlaybackProgress(playback_id, media_position_ms);
     };
@@ -193,6 +220,19 @@ void Application::Initialize() {
 #endif
     }
 
+#if CONFIG_HOME_LOCAL_LOGS
+    {
+        void* index = nullptr;
+        size_t size = 0;
+        if (Assets::GetInstance().GetAssetData("index.json", index, size) && index && size <= 65536) {
+            const auto crc = esp_crc32_le(0, static_cast<const uint8_t*>(index), size);
+            HomeLocalLog::GetInstance().Record("resource_index", "assets", 0,
+                "bytes=" + std::to_string(size) + " crc32=" + std::to_string(crc));
+        } else {
+            HomeLocalLog::GetInstance().Record("resource_index_unavailable", "assets", 0);
+        }
+    }
+#endif
 
     // Add state change listeners
     state_machine_.AddStateChangeListener([this](DeviceState old_state, DeviceState new_state) {
@@ -230,6 +270,10 @@ void Application::Initialize() {
                 wifi_disconnect_sequence_.fetch_add(1);
             }
         }
+#endif
+#if CONFIG_HOME_LOCAL_LOGS
+        // Never persist `data`: connecting events can contain network identifiers.
+        HomeLocalLog::GetInstance().Record("network", "board", 0, std::to_string(static_cast<int>(event)));
 #endif
         auto display = Board::GetInstance().GetDisplay();
 
@@ -766,6 +810,11 @@ void Application::CheckNewVersion() {
             retry_delay *= 2;  // Double the retry delay
             continue;
         }
+#if CONFIG_HOME_LOCAL_LOGS
+        // OTA's server clock includes a local offset; do not label it UTC.
+        // Until a verified UTC clock is available, retain boot + monotonic time.
+        HomeLocalLog::GetInstance().Record("configuration_ready", "ota", 0);
+#endif
         retry_count = 0;
         retry_delay = 10;  // Reset retry delay
 #if CONFIG_WAVESHARE_1_85C_HOME_NETWORK_ALERTS
@@ -982,6 +1031,12 @@ void Application::InitializeProtocol() {
         }
 #endif
         if (GetDeviceState() == kDeviceStateSpeaking) {
+#if CONFIG_HOME_LOCAL_LOGS
+            packet->source_channel_token = token;
+            // Cancellation may already have advanced the next global intent
+            // while waiting for this receive lock. Keep the accepted source.
+            packet->log_interaction_id = accepted_channel_intent_.load();
+#endif
 #if CONFIG_WAVESHARE_1_85C_HOME_NETWORK_ALERTS
             packet->source_channel_token = token;
             packet->source_request_id = media_decode_request_.load();
@@ -1138,6 +1193,9 @@ void Application::InitializeProtocol() {
                     if (!IsConversationEventCurrent(token, pause_sequence)) {
                         return;
                     }
+#if CONFIG_HOME_LOCAL_LOGS
+                    HomeLocalLog::GetInstance().Record("tts_start_received", "server", ConversationIntentSequence());
+#endif
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
@@ -1146,6 +1204,9 @@ void Application::InitializeProtocol() {
                     if (!IsConversationEventCurrent(token, pause_sequence)) {
                         return;
                     }
+#if CONFIG_HOME_LOCAL_LOGS
+                    HomeLocalLog::GetInstance().Record("tts_stop_received", "server", ConversationIntentSequence());
+#endif
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
@@ -1175,6 +1236,9 @@ void Application::InitializeProtocol() {
                         EndWaitingResponseTurn();
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
+#if CONFIG_HOME_LOCAL_LOGS
+                        HomeLocalLog::GetInstance().Record("assistant_text", "server", ConversationIntentSequence(), message);
+#endif
                     });
                 }
             }
@@ -1205,6 +1269,9 @@ void Application::InitializeProtocol() {
                     }
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
+#if CONFIG_HOME_LOCAL_LOGS
+                    HomeLocalLog::GetInstance().Record("recognition_text", "server_stt", ConversationIntentSequence(), message);
+#endif
                     HandleWaitingRecognition(waiting_turn, !message.empty());
 #if CONFIG_WAVESHARE_1_85C_HOME_NETWORK_ALERTS
                     RecordMediaRecognition(token, media_speech, !message.empty());
@@ -1376,6 +1443,9 @@ void Application::ToggleListeningPause() {
         return;
     }
     [[maybe_unused]] const auto request = pause_requests_.fetch_add(1) + 1;
+#if CONFIG_HOME_LOCAL_LOGS
+    HomeLocalLog::GetInstance().Record("listening_pause_requested", "boot_double_click", ConversationIntentSequence(), std::to_string(request));
+#endif
     ESP_LOGI(TAG, "Listening pause requested (sequence %lu)", static_cast<unsigned long>(request));
     xEventGroupSetBits(event_group_, MAIN_EVENT_LISTENING_PAUSE);
 #endif
@@ -2246,6 +2316,9 @@ void Application::Schedule(std::function<void()>&& callback) {
 }
 
 void Application::AbortSpeaking(AbortReason reason) {
+#if CONFIG_HOME_LOCAL_LOGS
+    HomeLocalLog::GetInstance().Record("playback_abort_requested", "application", ConversationIntentSequence(), std::to_string(static_cast<int>(reason)));
+#endif
     ESP_LOGI(TAG, "Abort speaking");
     aborted_ = true;
     if (protocol_) {

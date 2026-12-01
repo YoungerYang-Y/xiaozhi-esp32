@@ -10,6 +10,9 @@
 #include "board.h"
 #include "display.h"
 #include "settings.h"
+#if CONFIG_HOME_LOCAL_LOGS
+#include "home_local_log.h"
+#endif
 
 namespace {
 uint64_t HomeNow() { return esp_timer_get_time() / 1000; }
@@ -116,6 +119,9 @@ void Application::HomeCancelInteraction() {
 #if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
     CancelLocalPrompt(false);
 #endif
+#if CONFIG_HOME_LOCAL_LOGS
+    HomeLocalLog::GetInstance().Record("interaction_cancel", "home", ConversationIntentSequence());
+#endif
     home_pending_conversation_ = false;
     conversation_intent_.fetch_add(1);
     {
@@ -192,6 +198,9 @@ void Application::HomeSetManualOffline() {
 }
 
 bool Application::HandleHomePrimaryButton() {
+#if CONFIG_HOME_LOCAL_LOGS
+    HomeLocalLog::GetInstance().Record("button", "home", ConversationIntentSequence());
+#endif
 #if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
     if (low_battery_input_barrier_) {
         HomeCancelInteraction();
@@ -235,6 +244,9 @@ bool Application::HandleHomePrimaryButton() {
 }
 
 void Application::NetworkMenuPressed() {
+#if CONFIG_HOME_LOCAL_LOGS
+    HomeLocalLog::GetInstance().Record("network_menu", "home", ConversationIntentSequence());
+#endif
     if (home_assets_busy_ || GetDeviceState() == kDeviceStateUpgrading || home_configuring_)
         return;
     if (home_policy_.MenuOpen()) {
@@ -281,6 +293,9 @@ bool Application::HandleHomeTouch(int x, int y) {
 void Application::HomeExecuteMenu() {
     const auto mode = home_policy_.mode();
     int index = home_policy_.Selected();
+#if CONFIG_HOME_LOCAL_LOGS
+    HomeLocalLog::GetInstance().Record("network_menu_selection", "touch_or_boot", ConversationIntentSequence(), std::to_string(index));
+#endif
     const bool back = index == home_policy_.MenuSize() - 1;
     const bool config = index == home_policy_.MenuSize() - 2;
     const bool offline = (mode == HomeOfflinePolicy::Mode::Online && index == 0) ||
@@ -328,6 +343,9 @@ void Application::HomeStartCommand() {
     if (low_battery_input_barrier_)
         return;
 #endif
+#if CONFIG_HOME_LOCAL_LOGS
+    HomeLocalLog::GetInstance().Record("local_command_requested", "home", ConversationIntentSequence());
+#endif
     if (home_assets_busy_ || home_configuring_ || home_policy_.MenuOpen() || IsListeningPaused())
         return;
     if (!audio_service_.HasLocalCommands()) {
@@ -345,6 +363,9 @@ void Application::HomeStartCommand() {
         HomeRestoreStandby();
         return;
     }
+#if CONFIG_HOME_LOCAL_LOGS
+    HomeLocalLog::GetInstance().Record("local_command_opened", "home", ConversationIntentSequence(), std::to_string(generation));
+#endif
     SetDeviceState(kDeviceStateLocalCommand);
     audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
     if (home_command_timer_)
@@ -356,6 +377,9 @@ void Application::HomeHandleCommand(const std::string& action, uint64_t generati
     if (home_assets_busy_ || IsListeningPaused() || home_policy_.MenuOpen() ||
         !home_policy_.AcceptCommand(generation, HomeNow()))
         return;
+#if CONFIG_HOME_LOCAL_LOGS
+    HomeLocalLog::GetInstance().Record("local_command", "recognizer", ConversationIntentSequence(), action);
+#endif
     home_policy_.CancelCommand();
     audio_service_.StopLocalCommands();
     if (home_command_timer_)
@@ -401,6 +425,9 @@ void Application::HomeHandleCommand(const std::string& action, uint64_t generati
     }
     SetDeviceState(kDeviceStateOffline);
     display->SetChatMessage("assistant", feedback.c_str());
+#if CONFIG_HOME_LOCAL_LOGS
+    HomeLocalLog::GetInstance().Record("local_command_result", "home", ConversationIntentSequence(), feedback);
+#endif
     if (feedback != "操作失败" && action != "cancel")
         audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
     HomeRestoreStandby();
@@ -432,6 +459,9 @@ void Application::HomeStartConversation(const std::string& wake_word) {
     InitializeProtocol();
     auto protocol = protocol_;
     auto intent = ConversationIntentSequence();
+#if CONFIG_HOME_LOCAL_LOGS
+    HomeLocalLog::GetInstance().Record("conversation_requested", wake_word.empty() ? "boot" : "wake", intent, wake_word);
+#endif
     home_async_busy_ = true;
     SetDeviceState(kDeviceStateIdle);
     SetDeviceState(kDeviceStateConnecting);

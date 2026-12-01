@@ -24,6 +24,9 @@
 #include <atomic>
 
 #include "home_battery_status.h"
+#if CONFIG_HOME_LOCAL_LOGS
+#include "home_local_log.h"
+#endif
 #include "home_touch_gesture.h"
 #endif
 
@@ -337,6 +340,10 @@ private:
                             if (backlight != nullptr) {
                                 const esp_err_t err =
                                     backlight->SetDisplayOff(!backlight->display_off());
+#if CONFIG_HOME_LOCAL_LOGS
+                                HomeLocalLog::GetInstance().Record("screen_toggle", "touch", 0,
+                                    std::string(backlight->display_off() ? "off" : "on") + " error=" + std::to_string(err));
+#endif
                                 if (err != ESP_OK) {
                                     ESP_LOGW(TAG, "Touch backlight toggle failed: %s",
                                              esp_err_to_name(err));

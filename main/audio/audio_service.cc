@@ -440,6 +440,12 @@ void AudioService::AudioInputTask() {
 }
 
 void AudioService::AudioOutputTask() {
+#if CONFIG_HOME_LOCAL_LOGS
+    // Only this task owns the receipt latch. ResetDecoder can invalidate queued
+    // work, but must not erase the fact of a successful in-flight driver write.
+    bool conversation_output_started = false;
+    uint32_t conversation_output_generation = 0;
+#endif
     while (true) {
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
         audio_queue_cv_.wait(
@@ -502,7 +508,28 @@ void AudioService::AudioOutputTask() {
             callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
         }
 
+#if CONFIG_HOME_LOCAL_LOGS
+        const bool conversation_output = task.source_channel_token != 0 &&
+                                         task.log_interaction_id != 0 && task.playback_id == 0;
+        if (conversation_output && codec_->SupportsCheckedOutput()) {
+            const bool written = codec_->OutputDataChecked(task.pcm);
+            if (written && (!conversation_output_started ||
+                            conversation_output_generation != task.playback_generation)) {
+                conversation_output_started = true;
+                conversation_output_generation = task.playback_generation;
+                if (callbacks_.on_conversation_output_started) {
+                    callbacks_.on_conversation_output_started(
+                        task.source_channel_token, task.log_interaction_id, task.playback_generation);
+                }
+            }
+        } else {
+            // Unsupported codecs retain their existing output path and cannot
+            // provide a checked playback-start receipt.
+            codec_->OutputData(task.pcm);
+        }
+#else
         codec_->OutputData(task.pcm);
+#endif
 
         /* Update the last output time */
         last_output_time_ = std::chrono::steady_clock::now();
@@ -563,6 +590,10 @@ void AudioService::OpusCodecTask() {
             task.media_position_ms = packet->media_position_ms;
             task.local_sound_generation = packet.local_sound_generation;
             task.playback_generation = generation;
+#if CONFIG_HOME_LOCAL_LOGS
+            task.source_channel_token = packet->source_channel_token;
+            task.log_interaction_id = packet->log_interaction_id;
+#endif
 
             SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
             bool decoded = false;
