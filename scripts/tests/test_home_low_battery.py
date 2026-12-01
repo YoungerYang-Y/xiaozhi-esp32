@@ -18,7 +18,7 @@ POLICY_TEST = r'''
 #include "home_battery_filter.h"
 
 constexpr HomeBatteryCalibration kMeasuredExample{
-    true, 3600, 3900, 20, 3501, 3700, 3000, 4000};
+    true, 3600, 3900, 20, 3501, 3700, 3000, 4000, 3300, 3400, 2000, 2000, 1000};
 
 void state(HomeLowBatteryFilter& filter, int64_t now, BatteryState expected) {
     assert(filter.GetState(now) == expected);
@@ -126,11 +126,49 @@ int main() {
     strict_low.Observe(3500, 16000000);
     state(strict_low, 16000000, BatteryState::Low); // full dwell after equality reset
 
+    // Critical speech has its own lower entry and independent exit dwell.
+    HomeLowBatteryFilter critical(kMeasuredExample, true);
+    for (int64_t now = 0; now <= 3000000; now += 1000000)
+        critical.Observe(3450, now);
+    state(critical, 3000000, BatteryState::Low);
+    critical.Observe(3299, 4000000);
+    critical.Observe(3299, 5000000);
+    state(critical, 5000000, BatteryState::Low);
+    critical.Observe(3299, 6000000);
+    state(critical, 6000000, BatteryState::Critical);
+    critical.Observe(3400, 7000000);
+    critical.Observe(3400, 8000000);
+    state(critical, 8000000, BatteryState::Critical);
+    critical.Observe(3400, 9000000);
+    state(critical, 9000000, BatteryState::Low);
+    assert(!critical.RecoveryConfirmed());
+    HomeLowBatteryFilter boot_recovery(kMeasuredExample, true);
+    for (int64_t now = 0; now < 4000000; now += 1000000) {
+        boot_recovery.Observe(3800, now);
+        assert(!boot_recovery.RecoveryConfirmed());
+    }
+    boot_recovery.Observe(3800, 4000000);
+    assert(boot_recovery.RecoveryConfirmed());
+    boot_recovery.Invalidate();
+    assert(!boot_recovery.RecoveryConfirmed());
+
+    HomeBatteryFilter high(kMeasuredExample, true);
+    for (int i = 0; i < 5; ++i) high.AddSample(4000, i * 1000000LL);
+    assert(high.GetStatus(4000000).band == BatteryBand::Unknown);
+    high.AddSample(4000, 5000000);
+    assert(high.GetStatus(5000000).state == BatteryState::High);
+    for (int i = 6; i <= 8; ++i) high.AddSample(3880, i * 1000000LL);
+    assert(high.GetStatus(8000000).state == BatteryState::High); // exit dwell
+    high.AddSample(3880, 9000000);
+    assert(high.GetStatus(9000000).state == BatteryState::Normal);
+    high.Invalidate();
+    assert(high.GetStatus(10000000).state == BatteryState::Unknown);
+
     auto band_calibration = kMeasuredExample;
     band_calibration.two_to_three_mv = 4100;
     HomeBatteryFilter bands(band_calibration, true);
-    for (int i = 0; i < 5; ++i) bands.AddSample(4000, i * 1000000LL);
-    auto snapshot = bands.GetStatus(4000000);
+    for (int i = 0; i < 6; ++i) bands.AddSample(4000, i * 1000000LL);
+    auto snapshot = bands.GetStatus(5000000);
     assert(snapshot.state == BatteryState::Normal);
     assert(snapshot.band == BatteryBand::TwoBars); // configured band, not temporary 3 bars
 }

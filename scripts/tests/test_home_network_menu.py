@@ -442,7 +442,7 @@ struct Display {
 };
 struct LvglDisplay : Display {
     bool home_status_is_icon_ = false;
-    bool battery_status_supported_ = true, battery_status_unknown_ = true, battery_status_low_ = false;
+    bool battery_status_supported_ = true, battery_status_unknown_ = true, battery_status_low_ = false, battery_status_high_ = false;
     lv_obj_t* home_clock_label_ = nullptr;
     lv_obj_t* mute_label_ = nullptr;
     lv_obj_t* network_label_ = nullptr;

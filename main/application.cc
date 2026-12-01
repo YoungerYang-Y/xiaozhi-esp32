@@ -141,6 +141,9 @@ void Application::Initialize() {
     };
 #if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
     callbacks.on_local_sound_started = [this](uint32_t id) {
+        // Retain the actual output receipt even when the main task is joining
+        // audio workers during shutdown and cannot drain scheduled handlers.
+        local_sound_started_receipt_.store(id);
         Schedule([this, id]() { HandleLocalSoundStarted(id); });
     };
     callbacks.on_local_sound_finished = [this](uint32_t id, bool completed) {
@@ -189,6 +192,7 @@ void Application::Initialize() {
         }
 #endif
     }
+
 
     // Add state change listeners
     state_machine_.AddStateChangeListener([this](DeviceState old_state, DeviceState new_state) {
@@ -2289,6 +2293,11 @@ void Application::Reboot() {
     }
     protocol_.reset();
     audio_service_.Stop();
+#if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
+    // Stop joins all audio workers, so their output receipt is now stable.
+    // Settle only that receipt; unrelated queued work must not run at shutdown.
+    FlushLocalPromptReceiptForShutdown();
+#endif
 
     vTaskDelay(pdMS_TO_TICKS(1000));
     esp_restart();

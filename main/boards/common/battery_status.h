@@ -3,19 +3,25 @@
 
 // Optional coarse battery capability. Voltage and sampling timestamps belong
 // to the board sampler; callers must not infer charging or a percentage.
-enum class BatteryState { Unknown, Unclassified, Normal, Low };
+enum class BatteryState { Unknown, Unclassified, High, Normal, Low, Critical };
 enum class BatteryBand { Unknown, OneBar, TwoBars, ThreeBars };
 
 struct BatteryStatus {
     bool supported = false;
     BatteryState state = BatteryState::Unknown;
     BatteryBand band = BatteryBand::Unknown;
+    // Set only after fresh samples continuously confirm the normal recovery range.
+    bool recovery_confirmed = false;
 };
 
 inline const char* BatteryStateName(BatteryState state) {
     switch (state) {
         case BatteryState::Unclassified:
             return "unclassified";
+        case BatteryState::High:
+            return "high";
+        case BatteryState::Critical:
+            return "critical";
         case BatteryState::Normal:
             return "normal";
         case BatteryState::Low:

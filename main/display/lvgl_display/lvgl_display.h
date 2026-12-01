@@ -54,6 +54,7 @@ protected:
     bool battery_status_supported_ = false;
     bool battery_status_unknown_ = true;
     bool battery_status_low_ = false;
+    bool battery_status_high_ = false;
     bool home_status_is_icon_ = false;
 
     void ApplyBatteryStatusStyle(LvglTheme* theme);

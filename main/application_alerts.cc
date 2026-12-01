@@ -6,12 +6,22 @@
 #include "audio_codec.h"
 #include "board.h"
 #include "display.h"
+#include "settings.h"
+#if CONFIG_HOME_LOCAL_LOGS
+#include "home_local_log.h"
+#endif
 
 #include <esp_log.h>
 
 namespace {
 constexpr char kTag[] = "LocalAlerts";
 uint64_t NowMs() { return static_cast<uint64_t>(esp_timer_get_time() / 1000); }
+void RecordBatteryPrompt([[maybe_unused]] const char* event, [[maybe_unused]] uint64_t episode,
+                         [[maybe_unused]] const char* detail = "") {
+#if CONFIG_HOME_LOCAL_LOGS
+    HomeLocalLog::GetInstance().Record(event, "battery_reminder", episode, detail);
+#endif
+}
 }  // namespace
 
 uint32_t Application::AllocatePlaybackId() {
@@ -272,9 +282,15 @@ bool Application::TryStartPendingLocalPrompt(bool before_listening) {
     const auto state = GetDeviceState();
     const bool listening_gap = before_listening && state == kDeviceStateListening &&
                                listening_mode_ != kListeningModeRealtime && !IsListeningPaused();
-    const bool idle_gap =
-        !before_listening && (state == kDeviceStateIdle || (state == kDeviceStateActivating &&
-                                                            !activation_guidance_pending_.load()));
+    bool idle_gap = !before_listening &&
+                    (state == kDeviceStateIdle ||
+                     (state == kDeviceStateActivating && !activation_guidance_pending_.load()));
+#if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE
+    idle_gap = idle_gap || (!before_listening && state == kDeviceStateOffline);
+    if (home_assets_busy_.load() || home_configuring_.load() || home_menu_open_.load()) {
+        return false;
+    }
+#endif
     if ((!listening_gap && !idle_gap) || !audio_service_.IsPlaybackIdle() ||
         audio_service_.IsLocalSoundBusy() || audio_service_.IsVoiceDetected() ||
         notify_player_.IsBusy() || NowMs() < local_prompt_retry_after_ms_) {
@@ -288,9 +304,12 @@ bool Application::TryStartPendingLocalPrompt(bool before_listening) {
     LocalPromptContext request;
     std::string_view sound;
 #if CONFIG_WAVESHARE_1_85C_HOME_LOW_BATTERY_ALERTS
-    low_battery_reminder_.Observe(board.GetBatteryStatus());
-    if (low_battery_reminder_.HasPending()) {
-        if (!listening_gap && state != kDeviceStateIdle) {
+    if (InitializeLowBatteryReminder()) {
+        low_battery_reminder_.Observe(board.GetBatteryStatus());
+        PersistLowBatteryReminder();
+    }
+    if (low_battery_store_loaded_ && low_battery_reminder_.PendingEpisode() != 0) {
+        if (state == kDeviceStateActivating) {
             return false;
         }
         request.low_episode = low_battery_reminder_.PendingEpisode();
@@ -322,16 +341,23 @@ bool Application::TryStartPendingLocalPrompt(bool before_listening) {
     }
     request.id = AllocatePlaybackId();
     request.resume_listening = listening_gap;
+    request.restore_standby = low_battery_forced_standby_;
     request.intent = ConversationIntentSequence();
     request.pause_sequence = ListeningPauseSequence();
     request.channel = accepted_channel_token_.load();
+    if (request.kind == LocalPromptKind::LowBattery) {
+        low_battery_input_barrier_ = true;
+        audio_service_.SetInputPaused(true);
+    }
     if (!audio_service_.TryPlayLocalSound(sound, request.id)) {
         local_prompt_retry_after_ms_ = NowMs() + 5000;
+        ReleaseLowBatteryInputBarrier();
         return false;
     }
     // Worker callbacks only Schedule; this main-task record is installed before
     // their handlers can execute, even if the worker completed immediately.
     local_prompt_ = request;
+    low_battery_forced_standby_ = false;
     return true;
 }
 
@@ -339,6 +365,7 @@ void Application::CancelLocalPrompt(bool resume_after_cancel) {
     if (!resume_after_cancel) {
         local_prompt_gap_allowed_ = false;
     }
+    ReleaseLowBatteryInputBarrier();
     if (local_prompt_.id == 0) {
         return;
     }
@@ -356,6 +383,10 @@ void Application::HandleLocalSoundStarted(uint32_t id) {
     local_prompt_.started = true;
     if (local_prompt_.kind == LocalPromptKind::LowBattery) {
         low_battery_reminder_.MarkStarted(local_prompt_.low_episode);
+        // Only the first successful output receipt consumes the NVS latch.
+        // Admission, waiting and decode completion never count as speech.
+        PersistLowBatteryReminder();
+        RecordBatteryPrompt("battery_prompt_started", local_prompt_.low_episode);
     } else if (local_prompt_.kind == LocalPromptKind::Network) {
         connection_health_.MarkPromptStarted(local_prompt_.network_ticket);
     }
@@ -368,11 +399,22 @@ void Application::HandleLocalSoundFinished(uint32_t id, bool completed) {
     }
     const auto request = local_prompt_;
     local_prompt_ = {};
+    ReleaseLowBatteryInputBarrier();
+    if (request.kind == LocalPromptKind::LowBattery) {
+        RecordBatteryPrompt("battery_prompt_finished", request.low_episode,
+                            completed ? "completed" : "incomplete");
+    }
     ESP_LOGI(kTag, "Local prompt finished (id=%lu, completed=%d, started=%d)",
              static_cast<unsigned long>(id), completed, request.started);
     if (!completed && !request.started && !request.cancelled) {
         local_prompt_retry_after_ms_ = NowMs() + 5000;
     }
+#if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE
+    if (request.restore_standby && request.intent == ConversationIntentSequence() &&
+        (GetDeviceState() == kDeviceStateIdle || GetDeviceState() == kDeviceStateOffline)) {
+        HomeRestoreStandby();
+    }
+#endif
     const bool resume = request.resume_listening && !IsListeningPaused() &&
                         request.pause_sequence == ListeningPauseSequence() &&
                         request.intent == ConversationIntentSequence() &&
@@ -387,15 +429,141 @@ void Application::HandleLocalSoundFinished(uint32_t id, bool completed) {
     }
 }
 
+void Application::ReleaseLowBatteryInputBarrier() {
+    const bool was_blocked = low_battery_input_barrier_;
+    low_battery_input_barrier_ = false;
+    low_battery_forced_standby_ = false;
+    if (!was_blocked) {
+        return;
+    }
+#if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE
+    HomeRestoreStandby();
+#else
+    audio_service_.SetInputPaused(IsListeningPaused());
+#endif
+}
+
+void Application::FlushLocalPromptReceiptForShutdown() {
+    // Stop() has joined the worker. Consume only its exact output receipt;
+    // unrelated queued main-task work must never run during shutdown.
+    HandleLocalSoundStarted(local_sound_started_receipt_.load());
+    low_battery_store_retry_ms_ = 0;
+    PersistLowBatteryReminder();
+}
+
+bool Application::InitializeLowBatteryReminder() {
+#if CONFIG_WAVESHARE_1_85C_HOME_LOW_BATTERY_ALERTS
+    if (low_battery_store_loaded_) {
+        return true;
+    }
+    if (NowMs() < low_battery_store_retry_ms_) {
+        return false;
+    }
+    // New, additive namespace/key. Missing v1 means no prior output receipt;
+    // malformed/newer values and I/O errors fail closed and remain observable.
+    Settings settings("home_battery", true);
+    int32_t played = 0;
+    const auto error = settings.TryGetInt("played_v1", played);
+    if ((error != ESP_OK && error != ESP_ERR_NVS_NOT_FOUND) ||
+        (error == ESP_OK && played != 0 && played != 1)) {
+        ESP_LOGW(kTag, "Battery reminder NVS load failed (%s, value=%ld); sound deferred",
+                 esp_err_to_name(error), static_cast<long>(played));
+        RecordBatteryPrompt("battery_nvs_error", 0, "load");
+        low_battery_store_retry_ms_ = NowMs() + 5000;
+        return false;
+    }
+    low_battery_reminder_.RestorePlayed(error == ESP_OK && played == 1);
+    low_battery_store_loaded_ = true;
+    low_battery_store_retry_ms_ = 0;
+    return true;
+#else
+    return false;
+#endif
+}
+
+void Application::PersistLowBatteryReminder() {
+#if CONFIG_WAVESHARE_1_85C_HOME_LOW_BATTERY_ALERTS
+    if (!low_battery_store_loaded_ || !low_battery_reminder_.NeedsPersistence() ||
+        NowMs() < low_battery_store_retry_ms_) {
+        return;
+    }
+    Settings settings("home_battery", true);
+    const auto error = settings.TrySetIntAndCommit("played_v1", low_battery_reminder_.Played() ? 1 : 0);
+    if (error == ESP_OK) {
+        low_battery_reminder_.MarkPersisted();
+        low_battery_store_retry_ms_ = 0;
+    } else {
+        // Keep the runtime latch consumed and retry without replaying sound.
+        ESP_LOGW(kTag, "Battery reminder NVS commit failed (%s); retry pending",
+                 esp_err_to_name(error));
+        RecordBatteryPrompt("battery_nvs_error", 0, "commit");
+        low_battery_store_retry_ms_ = NowMs() + 5000;
+    }
+#endif
+}
+
+void Application::EndInteractionForLowBattery() {
+    CancelLocalPrompt(false);
+#if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE
+    // Retires command generations, protocol callbacks and queued audio too.
+    HomeCancelInteraction();
+    RetireConversationHealth();
+    low_battery_forced_standby_ = true;
+    low_battery_input_barrier_ = true;
+    SetDeviceState(home_policy_.mode() == HomeOfflinePolicy::Mode::Online ? kDeviceStateIdle
+                                                                       : kDeviceStateOffline);
+    HomeRestoreStandby();
+#else
+    EndConversationForConnectionFailure();
+    low_battery_forced_standby_ = true;
+    low_battery_input_barrier_ = true;
+    audio_service_.SetInputPaused(true);
+#endif
+    ESP_LOGI(kTag, "Battery reminder ended interaction after 30 seconds");
+}
+
+void Application::TickLowBatteryWait() {
+#if CONFIG_WAVESHARE_1_85C_HOME_LOW_BATTERY_ALERTS
+    auto* codec = Board::GetInstance().GetAudioCodec();
+    bool audible = codec && codec->GetOutputVolumeStatus().volume > 0;
+#if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE
+    audible = audible && !home_assets_busy_.load() && !home_configuring_.load() &&
+              !home_menu_open_.load();
+#endif
+    const auto state = GetDeviceState();
+    const bool interacting = state == kDeviceStateConnecting || state == kDeviceStateListening ||
+                             state == kDeviceStateSpeaking || state == kDeviceStateNotifying ||
+                             state == kDeviceStateLocalCommand;
+    if (low_battery_reminder_.InteractionWaitExpired(NowMs(), audible, interacting)) {
+        EndInteractionForLowBattery();
+    }
+#endif
+}
+
 void Application::TickLocalPrompts() {
 #if CONFIG_WAVESHARE_1_85C_HOME_LOW_BATTERY_ALERTS
-    low_battery_reminder_.Observe(Board::GetInstance().GetBatteryStatus());
+    if (InitializeLowBatteryReminder()) {
+        auto& board = Board::GetInstance();
+        const auto status = board.GetBatteryStatus();
+        low_battery_reminder_.Observe(status);
+        auto* codec = board.GetAudioCodec();
+        const bool qualified = status.supported && status.band != BatteryBand::Unknown &&
+                               status.state == BatteryState::Critical && codec &&
+                               codec->GetOutputVolumeStatus().volume > 0;
+        if (low_battery_input_barrier_ && !qualified) {
+            CancelLocalPrompt(true);
+        }
+        PersistLowBatteryReminder();
+        TickLowBatteryWait();
+    }
 #endif
     RefreshConnectionStatus();
     if (local_prompt_.id != 0 && !local_prompt_.started && !local_prompt_.cancelled) {
         bool still_pending = true;
         if (local_prompt_.kind == LocalPromptKind::LowBattery) {
             still_pending = low_battery_reminder_.PendingEpisode() == local_prompt_.low_episode;
+            auto* codec = Board::GetInstance().GetAudioCodec();
+            still_pending = still_pending && codec && codec->GetOutputVolumeStatus().volume > 0;
         } else if (local_prompt_.kind == LocalPromptKind::Network) {
             const auto current = connection_health_.GetPendingPrompt();
             still_pending = current.kind == local_prompt_.network_ticket.kind &&

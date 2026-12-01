@@ -289,9 +289,19 @@ void LvglDisplay::ApplyBatteryStatusStyle(LvglTheme* theme) {
     auto icon_font = text_font->line_height >= 40 ? theme->large_icon_font()->font()
                                                   : theme->icon_font()->font();
     lv_obj_set_style_text_font(battery_label_, battery_status_unknown_ ? text_font : icon_font, 0);
-    lv_obj_set_style_text_color(
-        battery_label_, battery_status_low_ ? lv_palette_main(LV_PALETTE_RED) : theme->text_color(),
-        0);
+    auto color = lv_color_hex(0xFFFFFF);
+    if (battery_status_unknown_) {
+        color = lv_color_hex(0x999999);
+    } else if (battery_status_low_) {
+        color = lv_color_hex(0xFF5252);
+    } else if (battery_status_high_) {
+        color = lv_color_hex(0x66DD66);
+    }
+    lv_obj_set_style_text_color(battery_label_, color, 0);
+    // A dark backing keeps white/gray readable in both light and dark themes.
+    lv_obj_set_style_bg_color(battery_label_, lv_color_hex(0x202020), 0);
+    lv_obj_set_style_bg_opa(battery_label_, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(battery_label_, 3, 0);
 }
 
 void LvglDisplay::UpdateStatusBar(bool update_all) {
@@ -402,7 +412,16 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
         }
         DisplayLockGuard lock(this);
         battery_status_unknown_ = strcmp(icon, "?") == 0;
-        battery_status_low_ = !battery_status_unknown_ && battery_status.state == BatteryState::Low;
+        const bool coarse = battery_status.state == BatteryState::Unclassified;
+        battery_status_low_ =
+            !battery_status_unknown_ &&
+            (battery_status.state == BatteryState::Low ||
+             battery_status.state == BatteryState::Critical ||
+             (coarse && battery_status.band == BatteryBand::OneBar));
+        battery_status_high_ =
+            !battery_status_unknown_ &&
+            (battery_status.state == BatteryState::High ||
+             (coarse && battery_status.band == BatteryBand::ThreeBars));
         if (battery_label_ != nullptr) {
             battery_icon_ = icon;
             lv_label_set_text(battery_label_, icon);

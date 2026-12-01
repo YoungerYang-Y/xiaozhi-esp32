@@ -10,6 +10,7 @@ import unittest
 
 from test_audio_capture_pause import without_includes
 from test_startup_wake_word_hint import definition
+from test_checked_settings import NVS_PLATFORM, settings_source
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -26,13 +27,25 @@ PLATFORM = r'''
 #include "main/connection_health.h"
 #include "main/low_battery_reminder.h"
 #include "main/waiting_response.h"
+#include "main/home_offline_policy.h"
 #include "main/device_state_machine.h"
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
-constexpr int ESP_OK = 0;
+
 uint64_t now_ms = 100;
 int64_t esp_timer_get_time() { return now_ms * 1000; }
+void esp_timer_stop(void*) {}
+void esp_timer_start_once(void*, int) {}
+uint64_t HomeNow() { return now_ms; }
+constexpr int pdPASS = 1;
+int xTaskCreate(void (*run)(void*), const char*, int, void* arg, int, void*) { run(arg); return pdPASS; }
+void vTaskDelete(void*) {}
+bool restarted = false;
+#define pdMS_TO_TICKS(ms) (ms)
+void vTaskDelay(int) {}
+void esp_restart() { restarted = true; }
+struct HomeWork { std::function<void()> run; };
 constexpr uint32_t MAIN_EVENT_VAD_CHANGE = 1 << 3;
 constexpr uint32_t MAIN_EVENT_WAKE_WORD_DETECTED = 1 << 2;
 constexpr uint32_t MAIN_EVENT_START_LISTENING = 1 << 10;
@@ -61,6 +74,7 @@ constexpr std::string_view OGG_POPUP = "popup";
 }
 struct Display {
     std::string status, message;
+    void ShowNotification(const char*) {}
     void SetStatus(const char* text) { status = text; }
     void SetChatMessage(const char*, const char* text) { message = text; }
     void ClearChatMessages() { message.clear(); }
@@ -95,6 +109,8 @@ struct AudioService {
     bool admit = true, input_paused = false;
     int requests = 0, cancels = 0, resets = 0;
     uint32_t id = 0;
+    std::function<void()> on_stop;
+    void Stop() { if (on_stop) on_stop(); }
     void SetCallbacks(AudioServiceCallbacks& value) { callbacks = value; }
     bool TryPlayLocalSound(std::string_view, uint32_t value) {
         ++requests; if (!admit) return false; busy = true; id = value; return true;
@@ -107,6 +123,11 @@ struct AudioService {
     bool IsAfeWakeWord() const { return false; }
     void ResetDecoder() { ++resets; }
     void ResetCapture() {}
+    bool HasLocalCommands() const { return true; }
+    bool StartLocalCommands(uint64_t) { ++command_starts; return true; }
+    int command_starts = 0;
+    void StopLocalCommands() { ++command_stops; }
+    int command_stops = 0;
     void EnableVoiceProcessing(bool enabled) { voice = enabled && !input_paused; }
     void EnableWakeWordDetection(bool enabled) { wake = enabled && !input_paused; }
     void SetInputPaused(bool paused) { input_paused = paused; if (paused) voice = wake = false; }
@@ -127,6 +148,7 @@ struct TokenProbe {
     std::atomic<uint64_t> value{0};
     mutable std::function<void()> after_load;
     void store(uint64_t next) { value.store(next); }
+    void operator=(uint64_t next) { store(next); }
     uint64_t load() const {
         const auto observed = value.load();
         if (after_load) { auto run = std::move(after_load); after_load = {}; run(); }
@@ -141,6 +163,7 @@ void Base(Application& app) {
     auto& board = Board::GetInstance();
     board.battery = {true, BatteryState::Unknown, BatteryBand::Unknown};
     board.codec.volume = 30;
+    app.InitializeLowBatteryReminder();
     app.SetDeviceState(kDeviceStateStarting);
     app.SetDeviceState(kDeviceStateActivating);
     app.SetDeviceState(kDeviceStateIdle);
@@ -321,9 +344,269 @@ int main(int argc, char** argv) {
     }
 #endif
 #if CONFIG_WAVESHARE_1_85C_HOME_LOW_BATTERY_ALERTS
+#if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE
+    if (scenario == "barrier-retry" || scenario == "barrier-mute" ||
+        scenario == "barrier-unknown" || scenario == "barrier-recovery" ||
+        scenario == "barrier-user-cancel" || scenario == "barrier-failed-playback") {
+        auto& board = Board::GetInstance();
+        board.battery = {true, BatteryState::Critical, BatteryBand::OneBar};
+        app.home_policy_.ManualOffline();
+        app.SetDeviceState(kDeviceStateOffline);
+        app.home_policy_.BeginCommand(now_ms);
+        app.SetDeviceState(kDeviceStateLocalCommand);
+        app.TickLocalPrompts();
+        now_ms += 30000;
+        if (scenario == "barrier-retry") app.audio_service_.admit = false;
+        app.TickLocalPrompts();
+        const auto intent = app.ConversationIntentSequence();
+        if (scenario == "barrier-retry") {
+            assert(!app.low_battery_input_barrier_ && !app.audio_service_.input_paused);
+            assert(app.low_battery_reminder_.HasPending() && saved.count("played_v1") == 0);
+            now_ms += 5000;
+            app.audio_service_.admit = true;
+            app.TickLocalPrompts();
+        }
+        assert(app.low_battery_input_barrier_ && app.audio_service_.input_paused && !app.audio_service_.wake);
+        app.HomeRestoreStandby();
+        app.HomeStartConversation("wake during prompt");
+        app.HomeStartCommand();
+        assert(app.ConversationIntentSequence() == intent && !app.home_policy_.CommandActive());
+        assert(app.audio_service_.input_paused && !app.audio_service_.wake);
+        if (scenario == "barrier-mute") board.codec.volume = 0;
+        else if (scenario == "barrier-unknown") board.battery = {true, BatteryState::Unknown, BatteryBand::Unknown};
+        else if (scenario == "barrier-recovery") board.battery = {true, BatteryState::Normal, BatteryBand::TwoBars, true};
+        else if (scenario == "barrier-user-cancel") {
+            app.audio_service_.Started(); // late receipt must still consume its own episode
+            app.HandleHomePrimaryButton();
+        } else if (scenario == "barrier-failed-playback") {
+            app.audio_service_.Finished(false);
+            app.Drain();
+        } else {
+            app.audio_service_.Started();
+            app.Drain();
+            assert(app.low_battery_input_barrier_ && app.audio_service_.input_paused);
+            app.audio_service_.Finished(true);
+            app.Drain();
+        }
+        app.TickLocalPrompts();
+        assert(!app.low_battery_input_barrier_ && !app.audio_service_.input_paused && app.audio_service_.wake);
+        assert(!app.IsListeningPaused() && !app.audio_service_.voice);
+        if (scenario == "barrier-user-cancel") {
+            app.Drain();
+            assert(saved.at("played_v1") == 1);
+        }
+        return 0;
+    }
+    if (scenario == "barrier-gap-user-cancel") {
+        Board::GetInstance().battery = {true, BatteryState::Critical, BatteryBand::OneBar};
+        app.home_policy_.RecoverySucceeded();
+        assert(app.home_policy_.ApplyRecovery());
+        Channel(app, 880, false);
+        Listen(app, 880);
+        auto old_protocol = app.protocol_;
+        assert(app.TryStartPendingLocalPrompt(true));
+        app.audio_service_.Started();
+        app.HandleHomePrimaryButton();
+        assert(app.GetDeviceState() == kDeviceStateIdle);
+        assert(!app.audio_service_.voice && !app.low_battery_input_barrier_);
+        app.audio_service_.Finished(false);
+        app.Drain();
+        assert(app.GetDeviceState() == kDeviceStateIdle && old_protocol->listens == 0);
+        assert(saved.at("played_v1") == 1);
+        return 0;
+    }
+    if (scenario == "barrier-preserves-pause") {
+        Board::GetInstance().battery = {true, BatteryState::Critical, BatteryBand::OneBar};
+        app.listening_paused_ = true;
+        app.pause_requests_ = 1;
+        app.processed_pause_requests_ = 1;
+        app.home_policy_.ManualOffline();
+        app.SetDeviceState(kDeviceStateOffline);
+        app.TickLocalPrompts();
+        assert(app.low_battery_input_barrier_ && app.audio_service_.input_paused);
+        app.audio_service_.Started();
+        app.audio_service_.Finished(true);
+        app.Drain();
+        assert(!app.low_battery_input_barrier_ && app.IsListeningPaused());
+        assert(app.audio_service_.input_paused && !app.audio_service_.wake && !app.audio_service_.voice);
+        return 0;
+    }
+    if (scenario == "barrier-async-open") {
+        app.home_policy_.RecoverySucceeded();
+        assert(app.home_policy_.ApplyRecovery());
+        app.protocol_.reset(); // no old close worker: exercise the new opener completion
+        app.HomeStartConversation("queued wake");
+        // The opener's completion is already queued while the main task is
+        // starting a low-battery prompt. Execute that actual completion later.
+        app.low_battery_input_barrier_ = true;
+        app.audio_service_.SetInputPaused(true);
+        app.Drain();
+        assert(app.audio_service_.input_paused && !app.audio_service_.wake && !app.audio_service_.voice);
+        assert(app.protocol_->listens == 0);
+        return 0;
+    }
+    if (scenario == "offline-battery" || scenario == "local-command-timeout" ||
+        scenario == "assets-block-wait") {
+        auto& board = Board::GetInstance();
+        board.battery = {true, BatteryState::Critical, BatteryBand::OneBar};
+        app.home_policy_.ManualOffline();
+        app.SetDeviceState(kDeviceStateOffline);
+        auto old_protocol = app.protocol_;
+        uint64_t command = 0;
+        uint32_t intent = app.ConversationIntentSequence();
+        if (scenario != "offline-battery") {
+            command = app.home_policy_.BeginCommand(now_ms);
+            app.SetDeviceState(kDeviceStateLocalCommand);
+            app.audio_service_.voice = true;
+            app.TickLocalPrompts();
+            now_ms += 29999;
+            app.TickLocalPrompts();
+            assert(app.audio_service_.requests == 0 && app.home_policy_.CommandActive());
+            if (scenario == "assets-block-wait") {
+                app.home_assets_busy_ = true;
+                now_ms += 1;
+                app.TickLocalPrompts();
+                now_ms += 60000;
+                app.TickLocalPrompts();
+                assert(app.home_policy_.CommandActive() && app.audio_service_.requests == 0);
+                app.home_assets_busy_ = false;
+                app.TickLocalPrompts();
+                now_ms += 29999;
+                app.TickLocalPrompts();
+                assert(app.audio_service_.requests == 0);
+            }
+            now_ms += 1;
+        }
+        app.TickLocalPrompts();
+        app.Drain();
+        assert(app.GetDeviceState() == kDeviceStateOffline && app.audio_service_.requests == 1);
+        assert(!app.audio_service_.voice && !app.home_policy_.CommandActive());
+        if (command) {
+            assert(app.ConversationIntentSequence() != intent);
+            assert(!app.home_policy_.AcceptCommand(command, now_ms));
+            assert(!app.conversation_events_enabled_.load() && app.accepted_channel_token_.load() == 0);
+            assert(old_protocol->closes == 1 && app.audio_service_.command_stops >= 1);
+        }
+        assert(app.audio_service_.input_paused && !app.audio_service_.wake);
+        app.HomeRestoreStandby();
+        assert(app.audio_service_.input_paused && !app.audio_service_.wake);
+        app.audio_service_.Started();
+        app.audio_service_.Finished(true);
+        app.Drain();
+        assert(!app.audio_service_.input_paused && app.audio_service_.wake);
+        assert(app.GetDeviceState() == kDeviceStateOffline && !app.audio_service_.voice);
+        assert(old_protocol->listens == 0 && saved.at("played_v1") == 1);
+        return 0;
+    }
+#endif
+    if (scenario == "reboot-queued-start" || scenario == "reboot-start-during-stop" ||
+        scenario == "reboot-no-output" || scenario == "reboot-unrelated-receipt") {
+        Board::GetInstance().battery = {true, BatteryState::Critical, BatteryBand::OneBar};
+        app.TickLocalPrompts();
+        assert(app.audio_service_.requests == 1 && saved.count("played_v1") == 0);
+        bool unrelated_work_ran = false;
+        app.Schedule([&] { unrelated_work_ran = true; });
+        if (scenario == "reboot-queued-start") {
+            app.audio_service_.Started(); // notification enqueued before reboot begins
+            assert(!app.local_prompt_.started && app.local_sound_started_receipt_.load() == app.local_prompt_.id);
+        } else if (scenario == "reboot-start-during-stop") {
+            app.audio_service_.on_stop = [&] { app.audio_service_.Started(); app.audio_service_.Finished(false); };
+        } else if (scenario == "reboot-unrelated-receipt") {
+            app.local_sound_started_receipt_.store(app.local_prompt_.id + 1);
+        }
+        app.Reboot();
+        assert(restarted && !unrelated_work_ran);
+        if (scenario == "reboot-no-output" || scenario == "reboot-unrelated-receipt") {
+            assert(saved.count("played_v1") == 0 && app.low_battery_reminder_.HasPending());
+        } else {
+            assert(saved.count("played_v1") && saved.at("played_v1") == 1 &&
+                   !app.low_battery_reminder_.HasPending());
+        }
+        return 0;
+    }
+    if (scenario == "receipt-persistence" || scenario == "commit-retry") {
+        auto& board = Board::GetInstance();
+        board.battery = {true, BatteryState::Critical, BatteryBand::OneBar};
+        app.TickLocalPrompts();
+        assert(app.audio_service_.requests == 1 && saved.count("played_v1") == 0);
+        if (scenario == "commit-retry") commit_results = {ESP_FAIL};
+        app.audio_service_.Started();
+        app.Drain();
+        if (scenario == "commit-retry") {
+            assert(saved.count("played_v1") == 0 && app.low_battery_reminder_.NeedsPersistence());
+            now_ms += 5000;
+            app.TickLocalPrompts();
+        }
+        assert(saved.at("played_v1") == 1 && !app.low_battery_reminder_.NeedsPersistence());
+        app.audio_service_.Finished(true);
+        app.Drain();
+        Application rebooted;
+        Base(rebooted);
+        rebooted.TickLocalPrompts();
+        assert(rebooted.audio_service_.requests == 0);
+        board.battery = {true, BatteryState::Normal, BatteryBand::TwoBars};
+        rebooted.TickLocalPrompts();
+        assert(saved.at("played_v1") == 1);
+        board.battery = {true, BatteryState::Normal, BatteryBand::TwoBars, true};
+        rebooted.TickLocalPrompts();
+        assert(saved.at("played_v1") == 0);
+        board.battery = {true, BatteryState::Critical, BatteryBand::OneBar};
+        rebooted.TickLocalPrompts();
+        assert(rebooted.audio_service_.requests == 1);
+        return 0;
+    }
+    if (scenario == "load-error") {
+        Application deferred;
+        get_results = {ESP_FAIL};
+        Base(deferred);
+        Board::GetInstance().battery = {true, BatteryState::Critical, BatteryBand::OneBar};
+        deferred.TickLocalPrompts();
+        assert(deferred.audio_service_.requests == 0 && !deferred.low_battery_store_loaded_);
+        now_ms += 5000;
+        deferred.TickLocalPrompts();
+        assert(deferred.audio_service_.requests == 1);
+        return 0;
+    }
+    if (scenario == "force-after-wait" || scenario == "mute-resets-wait" ||
+        scenario == "unknown-resets-wait") {
+        auto& board = Board::GetInstance();
+        board.battery = {true, BatteryState::Critical, BatteryBand::OneBar};
+        Channel(app, 450, false);
+        Listen(app, 450);
+        app.audio_service_.voice = true;
+        app.TickLocalPrompts();
+        now_ms += 29999;
+        app.TickLocalPrompts();
+        assert(app.GetDeviceState() == kDeviceStateListening && app.audio_service_.requests == 0);
+        if (scenario != "force-after-wait") {
+            if (scenario == "mute-resets-wait") board.codec.volume = 0;
+            else board.battery = {true, BatteryState::Unknown, BatteryBand::Unknown};
+            app.TickLocalPrompts();
+            now_ms += 60000;
+            app.TickLocalPrompts();
+            assert(app.GetDeviceState() == kDeviceStateListening && app.audio_service_.requests == 0);
+            board.codec.volume = 30;
+            board.battery = {true, BatteryState::Critical, BatteryBand::OneBar};
+            app.TickLocalPrompts();
+            now_ms += 29999;
+            app.TickLocalPrompts();
+            assert(app.audio_service_.requests == 0);
+        }
+        now_ms += 1;
+        app.TickLocalPrompts();
+        assert(app.GetDeviceState() == kDeviceStateIdle && app.audio_service_.requests == 1);
+        assert(!app.audio_service_.voice && !app.conversation_events_enabled_.load());
+        assert(app.low_battery_reminder_.HasPending() && saved.count("played_v1") == 0);
+        app.audio_service_.Started();
+        app.audio_service_.Finished(true);
+        app.Drain();
+        assert(app.protocol_->listens == 0 && !app.audio_service_.voice);
+        assert(saved.at("played_v1") == 1);
+        return 0;
+    }
     if (scenario == "listen-gap" || scenario == "drained-gap") {
         auto& board = Board::GetInstance();
-        board.battery = {true, BatteryState::Low, BatteryBand::OneBar};
+        board.battery = {true, BatteryState::Critical, BatteryBand::OneBar};
         Channel(app, 400, false);
         Listen(app, 400);
         app.SetDeviceState(kDeviceStateSpeaking);
@@ -347,7 +630,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (scenario == "paused-late-start") {
-        Board::GetInstance().battery = {true, BatteryState::Low, BatteryBand::OneBar};
+        Board::GetInstance().battery = {true, BatteryState::Critical, BatteryBand::OneBar};
         app.TickLocalPrompts();
         assert(app.audio_service_.requests == 1);
         app.audio_service_.Started(); // receipt is queued, not yet consumed
@@ -363,7 +646,7 @@ int main(int argc, char** argv) {
     }
     if (scenario == "mute-and-retry") {
         auto& board = Board::GetInstance();
-        board.battery = {true, BatteryState::Low, BatteryBand::OneBar};
+        board.battery = {true, BatteryState::Critical, BatteryBand::OneBar};
         board.codec.volume = 0;
         app.TickLocalPrompts();
         assert(app.audio_service_.requests == 0 && app.low_battery_reminder_.HasPending());
@@ -374,7 +657,7 @@ int main(int argc, char** argv) {
     }
     if (scenario == "active-user-first-listen") {
         auto& board = Board::GetInstance();
-        board.battery = {true, BatteryState::Low, BatteryBand::OneBar};
+        board.battery = {true, BatteryState::Critical, BatteryBand::OneBar};
         app.low_battery_reminder_.Observe(board.battery);
         Channel(app, 800, false);
         Listen(app, 800);
@@ -417,6 +700,8 @@ class ApplicationAlertsTests(unittest.TestCase):
             void Emit(const HealthEvent& event) { if (health) health(event); }
             uint64_t channel_token() const { return token; }
             bool IsAudioChannelOpened() const { return true; }
+            bool Start() { return true; }
+            void SendWakeWordDetected(const std::string&) {}
             bool OpenAudioChannel() { return true; }
             void CloseAudioChannel() { ++closes; }
             void SendStartListening(ListeningMode) { ++listens; }
@@ -442,7 +727,28 @@ class ApplicationAlertsTests(unittest.TestCase):
 struct Application {
     DeviceStateMachine state_machine_;
     AudioService audio_service_; NotifyPlayer notify_player_;
-    std::unique_ptr<Protocol> protocol_ = std::make_unique<Protocol>();
+    std::shared_ptr<Protocol> protocol_ = std::make_shared<Protocol>();
+#if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE
+    HomeOfflinePolicy home_policy_;
+    std::atomic_bool home_assets_busy_{false}, home_configuring_{false}, home_menu_open_{false};
+    std::atomic_bool home_async_busy_{false};
+    bool home_pending_conversation_ = false;
+    std::atomic_bool home_disconnect_pending_{false}, home_online_{true};
+    std::string home_pending_wake_;
+    void HomeStartCommand();
+    void HomeStartConversation(const std::string& wake = "");
+    bool HomeAllowsConversation() const;
+    void InitializeProtocol() { protocol_ = std::make_shared<Protocol>(); }
+    ListeningMode GetDefaultListeningMode() const { return kListeningModeAutoStop; }
+    void HomeSetManualOffline() { assert(false); }
+    std::string home_reason_;
+    void* home_command_timer_ = nullptr;
+    void HomeCancelInteraction();
+    void HomeRestoreStandby();
+    void HomeRetireProtocol();
+    void HomeShowMenu() { assert(false); }
+    bool HandleHomePrimaryButton();
+#endif
     std::deque<std::function<void()>> tasks;
     uint32_t events = 0; uint32_t* event_group_ = &events;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
@@ -457,6 +763,7 @@ struct Application {
     void InstallHealthCallback(uint32_t callback_epoch);
     void PlaybackDrained();
     void TtsStopped();
+    void Reboot();
     void SetListeningMode(ListeningMode);
     bool SetDeviceState(DeviceState);
     bool IsListeningPaused() const;
@@ -466,6 +773,7 @@ struct Application {
     bool AcceptConversationChannel();
     bool ApplyPendingListeningPause();
     void BeginWaitingResponseTurn();
+    void EndWaitingResponseTurn();
     void HandleWaitingSpeech(uint64_t, Protocol::ChannelToken, uint32_t);
     void StartListeningAudio();
     void ConfigureWakeWordForListening();
@@ -485,6 +793,7 @@ struct Application {
             "bool Application::AcceptConversationChannel()",
             "bool Application::ApplyPendingListeningPause()",
             "void Application::BeginWaitingResponseTurn()",
+            "void Application::EndWaitingResponseTurn()",
             "void Application::HandleWaitingSpeech(",
             "void Application::StartListeningAudio()",
             "void Application::ConfigureWakeWordForListening()",
@@ -494,7 +803,16 @@ struct Application {
             "void Application::HandleStopListeningEvent()",
             "void Application::AbortSpeaking(",
             "void Application::ContinueOpenAudioChannel(",
+            "void Application::Reboot()",
         ])
+        home = (ROOT / "main/application_home.cc").read_text()
+        methods += '\n#if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE\n' + '\n'.join(
+            definition(home, name) for name in ["bool RunHomeWork(",
+                "void Application::HomeCancelInteraction()", "void Application::HomeRestoreStandby()",
+                "void Application::HomeRetireProtocol()", "void Application::HomeStartCommand()",
+                "void Application::HomeStartConversation(", "bool Application::HomeAllowsConversation() const",
+                "bool Application::HandleHomePrimaryButton()"]
+        ) + '\n#endif\n'
         install = '\n#if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS\n'
         install += 'void Application::InstallAudioCallbacks() { AudioServiceCallbacks callbacks;\n'
         install += definition(source, "callbacks.on_local_sound_started =") + ';\n'
@@ -514,25 +832,30 @@ struct Application {
         install += 'const auto pause_sequence = ListeningPauseSequence();\n'
         install += definition(source, "Schedule([this, token, pause_sequence]()", occurrence=1) + '); }\n#endif\n'
         cpp = directory / "app.cc"
-        cpp.write_text(PLATFORM + protocol_stub + app + methods +
+        nvs = NVS_PLATFORM.replace('assert(std::string(ns) == "audio");',
+                                   'assert(std::string(ns) == "home_battery");')
+        cpp.write_text(nvs + settings_source() + PLATFORM + protocol_stub + app + methods +
                        without_includes((ROOT / "main/application_alerts.cc").read_text()) +
                        install + CHECKS, encoding="utf-8")
         cls.binaries = {}
-        for network, low in ((1, 1), (1, 0), (0, 1), (0, 0)):
+        for network, low, offline in ((1, 1, 0), (1, 0, 0), (0, 1, 0), (0, 0, 0), (0, 1, 1)):
             local = int(network or low)
-            binary = directory / f"app-{network}-{low}"
+            binary = directory / f"app-{network}-{low}-{offline}"
             result = subprocess.run(compiler + ["-std=c++23", "-pthread", "-I", str(ROOT),
                                     "-I", str(directory), "-DCONFIG_WAVESHARE_1_85C_HOME=1",
                                     f"-DCONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS={local}",
                                     f"-DCONFIG_WAVESHARE_1_85C_HOME_NETWORK_ALERTS={network}",
                                     f"-DCONFIG_WAVESHARE_1_85C_HOME_LOW_BATTERY_ALERTS={low}",
+                                    f"-DCONFIG_WAVESHARE_1_85C_HOME_OFFLINE={offline}",
                                     str(cpp), str(ROOT / "main/device_state_machine.cc"),
                                     "-o", str(binary)], capture_output=True, text=True, timeout=30)
             if result.returncode:
                 raise AssertionError(result.stdout + result.stderr)
-            cls.binaries[(network, low)] = binary
+            cls.binaries[(network, low, offline)] = binary
 
     def scenario(self, name, configuration=(1, 1)):
+        if len(configuration) == 2:
+            configuration += (0,)
         result = subprocess.run([str(self.binaries[configuration]), name],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -578,3 +901,33 @@ struct Application {
         self.scenario("phase-evidence", (1, 0))
         self.scenario("mute-and-retry", (0, 1))
         self.scenario("disabled", (0, 0))
+
+    def test_only_actual_output_persists_the_reminder_across_restarts(self):
+        self.scenario("receipt-persistence")
+
+    def test_failed_nvs_commit_retries_without_repeating_the_sound(self):
+        self.scenario("commit-retry")
+
+    def test_failed_nvs_load_defers_sound_and_retries(self):
+        self.scenario("load-error")
+
+    def test_continuous_thirty_second_wait_ends_interaction_without_reopening_it(self):
+        self.scenario("force-after-wait")
+        self.scenario("mute-resets-wait")
+        self.scenario("unknown-resets-wait")
+
+    def test_offline_battery_and_local_command_timeout_use_real_home_cancellation(self):
+        for scenario in ("offline-battery", "local-command-timeout", "assets-block-wait"):
+            self.scenario(scenario, (0, 1, 1))
+
+    def test_reboot_flushes_only_actual_output_receipts_without_draining_other_work(self):
+        for scenario in ("reboot-queued-start", "reboot-start-during-stop", "reboot-no-output",
+                         "reboot-unrelated-receipt"):
+            self.scenario(scenario)
+
+    def test_low_battery_barrier_blocks_new_home_input_and_always_releases(self):
+        for scenario in ("barrier-retry", "barrier-mute", "barrier-unknown", "barrier-recovery",
+                         "barrier-user-cancel", "barrier-failed-playback", "barrier-preserves-pause",
+                         "barrier-async-open", "barrier-gap-user-cancel"):
+            with self.subTest(scenario=scenario):
+                self.scenario(scenario, (0, 1, 1))

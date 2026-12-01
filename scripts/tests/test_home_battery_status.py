@@ -88,7 +88,7 @@ inline std::mutex control, log_lock;
 inline std::condition_variable changed;
 inline size_t completed_samples = 0;
 inline bool block_read = false, read_entered = false;
-inline std::vector<std::string> info, warnings;
+inline std::vector<std::string> info, warnings, diagnostics;
 
 inline void Log(bool warning, const char* format, ...) {
     char message[256];
@@ -375,7 +375,7 @@ int main(int argc, char** argv) {
     } else if (scenario == "calibrated-policy") {
         // Synthetic test parameters only; no value here is a device recommendation.
         constexpr HomeBatteryCalibration calibration{
-            true, 3600, 3900, 20, 3500, 3700, 3000, 4000};
+            true, 3600, 3900, 20, 3500, 3700, 3000, 4000, 3200, 3300, 2000, 2000, 1000};
         Fake::pin_mv = 1100;  // 3300 mV synthetic battery rail after x3 scaling.
         {
             HomeBatteryStatus sampler(calibration);
@@ -386,7 +386,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 4; ++i) Fake::Step(1100);
             auto status = sampler.GetStatus();
             assert(status.state == BatteryState::Normal);
-            assert(status.band == BatteryBand::OneBar);
+            assert(status.band == BatteryBand::Unknown); // band confirmation still running
             Fake::Step(1100);
             Fake::Step(1100);
             for (int i = 0; i < 20; ++i) {
@@ -405,17 +405,18 @@ int main(int argc, char** argv) {
             assert(sampler.GetStatus().state == BatteryState::Low);
             Fake::Step(1334);
             Fake::Step(1334);
-            assert(sampler.GetStatus().state == BatteryState::Normal);
+            assert(sampler.GetStatus().state == BatteryState::High);
+            assert(sampler.GetStatus().recovery_confirmed);
         }
     } else if (scenario == "calibration-disabled") {
         constexpr HomeBatteryCalibration calibration{
-            true, 3600, 3900, 20, 3500, 3700, 3000, 4000};
+            true, 3600, 3900, 20, 3500, 3700, 3000, 4000, 3200, 3300, 2000, 2000, 1000};
         Fake::pin_mv = 1100;
         {
             HomeBatteryStatus sampler(calibration);
             assert(sampler.Start(GPIO_NUM_8));
             Fake::WaitSamples(1);
-            for (int i = 0; i < 4; ++i) Fake::Step(1100);
+            for (int i = 0; i < 7; ++i) Fake::Step(1100);
             const auto status = sampler.GetStatus();
             assert(status.state == BatteryState::Unclassified);
             assert(status.band == BatteryBand::OneBar);  // Temporary band remains available.
@@ -423,7 +424,7 @@ int main(int argc, char** argv) {
     } else if (scenario == "strict-low-threshold") {
         // Synthetic 3501 mV is exactly reachable through the x3 ADC scaling.
         constexpr HomeBatteryCalibration calibration{
-            true, 3600, 3900, 20, 3501, 3700, 3000, 4000};
+            true, 3600, 3900, 20, 3501, 3700, 3000, 4000, 3200, 3300, 2000, 2000, 1000};
         Fake::pin_mv = 1167;  // 3501 mV synthetic battery rail.
         {
             HomeBatteryStatus sampler(calibration);
@@ -451,6 +452,20 @@ int main(int argc, char** argv) {
             Fake::Step(1166);
             assert(sampler.GetStatus().state == BatteryState::Low);
         }
+    } else if (scenario == "battery-diagnostics") {
+        HomeBatteryStatus sampler;
+        start(sampler);
+        assert(Fake::diagnostics.size() == 2); // initial unknown then completed median
+        assert(Fake::diagnostics.front().find("mv=unknown") != std::string::npos);
+        assert(Fake::diagnostics.back().find("mv=3801") != std::string::npos);
+        for (int i = 0; i < 59; ++i) Fake::Step();
+        assert(Fake::diagnostics.size() == 2);
+        Fake::Step();
+        assert(Fake::diagnostics.size() == 3); // 60 seconds since last diagnostic
+        Fake::Step(1267, ESP_FAIL);
+        assert(Fake::diagnostics.size() == 4);
+        recover(sampler);
+        assert(Fake::diagnostics.size() == 5);
     } else if (scenario == "stop-during-read") {
         Fake::block_read = true;
         auto sampler = std::make_unique<HomeBatteryStatus>();
@@ -493,6 +508,7 @@ class HomeBatteryStatusTest(unittest.TestCase):
         source.write_text(r'''
 #include <cassert>
 #include <limits>
+#include <cstdio>
 #include <string>
 #include "home_battery_filter.h"
 
@@ -507,11 +523,22 @@ void band(HomeBatteryFilter& filter, int64_t now, BatteryBand expected) {
     const auto status = filter.GetStatus(now);
     assert(status.supported);
     assert(status.state == BatteryState::Unclassified);
+    if (status.band != expected) {
+        fprintf(stderr, "band mismatch at %lld us: actual=%d expected=%d\n",
+                static_cast<long long>(now), int(status.band), int(expected));
+    }
     assert(status.band == expected);
 }
 
 void fill(HomeBatteryFilter& filter, int mv, int64_t& now) {
     for (int i = 0; i < 5; ++i) {
+        filter.AddSample(mv, now);
+        now += 1000000;
+    }
+}
+
+void settle(HomeBatteryFilter& filter, int mv, int64_t& now) {
+    for (int i = 0; i < 8; ++i) {
         filter.AddSample(mv, now);
         now += 1000000;
     }
@@ -551,9 +578,9 @@ int main(int argc, char** argv) {
             band(filter, now, BatteryBand::TwoBars);
             now += 1000000;
         }
-        fill(filter, 2500, now);
+        settle(filter, 2500, now);
         band(filter, now, BatteryBand::OneBar);
-        fill(filter, 4400, now);
+        settle(filter, 4400, now);
         band(filter, now, BatteryBand::ThreeBars);
     } else if (scenario == "stale") {
         fill(filter, 3800, now);
@@ -599,38 +626,67 @@ int main(int argc, char** argv) {
         }
         filter.AddSample(3800, now);
         band(filter, now, BatteryBand::TwoBars);
+    } else if (scenario == "coarse-dwell") {
+        // Default display policy is approximate; speech stays unclassified.
+        fill(filter, 3650, now);
+        band(filter, now, BatteryBand::TwoBars);
+        fill(filter, 3499, now);
+        band(filter, now, BatteryBand::TwoBars); // median low for only 2 seconds
+        filter.AddSample(3499, now);
+        band(filter, now, BatteryBand::OneBar); // full 3-second dwell
+        now += 1000000;
+        fill(filter, 3529, now);
+        band(filter, now, BatteryBand::OneBar); // recovery hysteresis
+        for (int i = 0; i < 8; ++i) { filter.AddSample(3530, now); now += 1000000; }
+        band(filter, now, BatteryBand::TwoBars);
+        for (int i = 0; i < 8; ++i) { filter.AddSample(3900, now); now += 1000000; }
+        band(filter, now, BatteryBand::ThreeBars);
+        fill(filter, 3871, now);
+        band(filter, now, BatteryBand::ThreeBars);
+        for (int i = 0; i < 8; ++i) { filter.AddSample(3870, now); now += 1000000; }
+        band(filter, now, BatteryBand::TwoBars);
+        // A short median dip is cancelled on recovery, not accumulated.
+        for (int i = 0; i < 5; ++i) { filter.AddSample(3499, now); now += 100000; }
+        band(filter, now, BatteryBand::TwoBars);
+        for (int i = 0; i < 3; ++i) { filter.AddSample(3800, now); now += 100000; }
+        band(filter, now, BatteryBand::TwoBars);
+        filter.Invalidate();
+        fill(filter, 3400, now);
+        assert(filter.GetStatus(now).band == BatteryBand::Unknown);
+        // Stale data discards this pending red transition too.
+        filter.GetStatus(now + 3000000);
+        unknown(filter, now + 3000000);
     } else if (scenario == "initial-boundaries") {
-        for (int mv : {3649, 3650, 3949, 3950}) {
+        for (int mv : {3499, 3500, 3899, 3900}) {
             filter.Invalidate();
-            fill(filter, mv, now);
-            band(filter, now, mv < 3650 ? BatteryBand::OneBar :
-                 mv < 3950 ? BatteryBand::TwoBars : BatteryBand::ThreeBars);
+            settle(filter, mv, now);
+            band(filter, now, mv < 3500 ? BatteryBand::OneBar :
+                 mv < 3900 ? BatteryBand::TwoBars : BatteryBand::ThreeBars);
         }
     } else if (scenario == "hysteresis") {
-        fill(filter, 3600, now);
-        fill(filter, 3679, now);
+        settle(filter, 3400, now);
+        settle(filter, 3529, now);
         band(filter, now, BatteryBand::OneBar);
-        fill(filter, 3680, now);
+        settle(filter, 3530, now);
         band(filter, now, BatteryBand::TwoBars);
-        fill(filter, 3621, now);
+        settle(filter, 3500, now);
         band(filter, now, BatteryBand::TwoBars);
-        fill(filter, 3620, now);
+        settle(filter, 3499, now);
         band(filter, now, BatteryBand::OneBar);
-        fill(filter, 4000, now);
+        settle(filter, 4000, now);
         band(filter, now, BatteryBand::ThreeBars);
-        fill(filter, 3921, now);
+        settle(filter, 3871, now);
         band(filter, now, BatteryBand::ThreeBars);
-        fill(filter, 3920, now);
+        settle(filter, 3870, now);
         band(filter, now, BatteryBand::TwoBars);
-        fill(filter, 3979, now);
+        settle(filter, 3899, now);
         band(filter, now, BatteryBand::TwoBars);
-        fill(filter, 3980, now);
+        settle(filter, 3900, now);
         band(filter, now, BatteryBand::ThreeBars);
-        fill(filter, 3500, now);
+        settle(filter, 3400, now);
         band(filter, now, BatteryBand::OneBar);
-        // Rebuilding a window also discards the old hysteresis anchor.
         filter.Invalidate();
-        fill(filter, 3650, now);
+        fill(filter, 3500, now);
         band(filter, now, BatteryBand::TwoBars);
     } else {
         assert(false);
@@ -646,9 +702,23 @@ int main(int argc, char** argv) {
             path = cls.build / header
             path.parent.mkdir(exist_ok=True, parents=True)
             path.write_text('#include "fake_idf.h"\n', encoding="utf-8")
+        (cls.build / "home_local_log.h").write_text(r'''
+#include "fake_idf.h"
+#include <string_view>
+class HomeLocalLog {
+public:
+    static HomeLocalLog& GetInstance() { static HomeLocalLog log; return log; }
+    bool Record(const char* event, const char* source, uint64_t interaction, std::string_view text) {
+        assert(std::string(event) == "battery" && std::string(source) == "adc" && interaction == 0);
+        Fake::diagnostics.emplace_back(text);
+        return false; // A rejected log must never disturb sampling or classification.
+    }
+};
+''', encoding="utf-8")
         (cls.build / "sdkconfig.h").write_text(
             "#define CONFIG_WAVESHARE_1_85C_HOME 1\n"
-            "#define CONFIG_WAVESHARE_1_85C_HOME_LOW_BATTERY_ALERTS 1\n", encoding="utf-8")
+            "#define CONFIG_WAVESHARE_1_85C_HOME_LOW_BATTERY_ALERTS 1\n"
+            "#define CONFIG_HOME_LOCAL_LOGS 1\n", encoding="utf-8")
         source = cls.build / "battery_sampler.cc"
         source.write_text(SAMPLER_TEST, encoding="utf-8")
         cls.sampler_binary = cls.build / "battery_sampler"
@@ -677,14 +747,14 @@ int main(int argc, char** argv) {
 
     def test_filter_policy(self):
         for scenario in ("startup-median", "range", "stale", "partial-stale",
-                         "interrupted-recovery", "initial-boundaries", "hysteresis"):
+                         "interrupted-recovery", "initial-boundaries", "hysteresis", "coarse-dwell"):
             with self.subTest(scenario=scenario):
                 self.run_scenario(self.binary, scenario)
 
     def test_sampler_system_boundaries(self):
         for scenario in ("initialization-cleanup", "sampling-recovery", "stalled-task",
                          "concurrent-snapshots", "calibrated-policy",
-                         "strict-low-threshold", "stop-during-read"):
+                         "strict-low-threshold", "battery-diagnostics", "stop-during-read"):
             with self.subTest(scenario=scenario):
                 self.run_scenario(self.sampler_binary, scenario)
 

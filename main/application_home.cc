@@ -113,6 +113,9 @@ void Application::HomeRetireProtocol() {
 }
 
 void Application::HomeCancelInteraction() {
+#if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
+    CancelLocalPrompt(false);
+#endif
     home_pending_conversation_ = false;
     conversation_intent_.fetch_add(1);
     {
@@ -136,6 +139,12 @@ void Application::HomeCancelInteraction() {
 }
 
 void Application::HomeRestoreStandby() {
+#if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
+    if (low_battery_input_barrier_) {
+        audio_service_.SetInputPaused(true);
+        return;
+    }
+#endif
     if (home_assets_busy_)
         return;
     auto* display = Board::GetInstance().GetDisplay();
@@ -183,6 +192,16 @@ void Application::HomeSetManualOffline() {
 }
 
 bool Application::HandleHomePrimaryButton() {
+#if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
+    if (low_battery_input_barrier_) {
+        HomeCancelInteraction();
+        RetireConversationHealth();
+        SetDeviceState(home_policy_.mode() == HomeOfflinePolicy::Mode::Online ? kDeviceStateIdle
+                                                                           : kDeviceStateOffline);
+        HomeRestoreStandby();
+        return true;
+    }
+#endif
     if (home_assets_busy_ || GetDeviceState() == kDeviceStateUpgrading)
         return true;
     if (home_policy_.MenuOpen()) {
@@ -305,6 +324,10 @@ void Application::HomeExecuteMenu() {
 }
 
 void Application::HomeStartCommand() {
+#if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
+    if (low_battery_input_barrier_)
+        return;
+#endif
     if (home_assets_busy_ || home_configuring_ || home_policy_.MenuOpen() || IsListeningPaused())
         return;
     if (!audio_service_.HasLocalCommands()) {
@@ -384,6 +407,10 @@ void Application::HomeHandleCommand(const std::string& action, uint64_t generati
 }
 
 void Application::HomeStartConversation(const std::string& wake_word) {
+#if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
+    if (low_battery_input_barrier_)
+        return;
+#endif
     if (!HomeAllowsConversation() || IsListeningPaused())
         return;
     if (home_async_busy_) {
@@ -417,6 +444,10 @@ void Application::HomeStartConversation(const std::string& wake_word) {
                 if (intent != ConversationIntentSequence() || protocol_ != protocol ||
                     !HomeAllowsConversation() || IsListeningPaused())
                     return;
+#if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
+                if (low_battery_input_barrier_)
+                    return;
+#endif
                 if (!opened) {
                     home_online_ = false;
                     home_reason_ = "语音服务不可用";

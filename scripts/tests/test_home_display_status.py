@@ -43,6 +43,11 @@ void lv_label_set_text_fmt(lv_obj_t* obj, const char* fmt, int value) {
 void lv_obj_set_style_text_font(lv_obj_t* obj, const lv_font_t* font, int) { obj->font = font; }
 void lv_obj_set_style_text_color(lv_obj_t* obj, int color, int) { obj->color = color; }
 int lv_palette_main(int) { return 99; }
+int lv_color_hex(int value) { return value; }
+constexpr int LV_OPA_COVER = 255;
+void lv_obj_set_style_bg_color(lv_obj_t*, int, int) {}
+void lv_obj_set_style_bg_opa(lv_obj_t*, int, int) {}
+void lv_obj_set_style_radius(lv_obj_t*, int, int) {}
 bool lv_obj_has_flag(lv_obj_t* obj, int flag) { return obj->flags & flag; }
 void lv_obj_add_flag(lv_obj_t* obj, int flag) { obj->flags |= flag; }
 void lv_obj_remove_flag(lv_obj_t* obj, int flag) { obj->flags &= ~flag; }
@@ -106,7 +111,7 @@ struct LvglDisplay {
     const char* battery_icon_ = nullptr;
     const char* network_icon_ = nullptr;
     bool muted_ = false;
-    bool battery_status_supported_ = false, battery_status_unknown_ = true, battery_status_low_ = false;
+    bool battery_status_supported_ = false, battery_status_unknown_ = true, battery_status_low_ = false, battery_status_high_ = false;
     void* pm_lock_ = nullptr;
     LvglTheme theme;
     LvglTheme* current_theme_ = &theme;
@@ -145,7 +150,7 @@ int main(int argc, char** argv) {
     assert(board.legacy_reads == 0 && board.battery_reads == 1);
     assert(display.battery.text == "?");
     assert(display.battery.font == display.theme.text_font()->font());
-    assert(display.battery.color == display.theme.text_color());
+    assert(display.battery.color == 0x999999);
     assert(app.sounds == 0 && lv_obj_has_flag(&display.popup, LV_OBJ_FLAG_HIDDEN));
     if (scenario == "unknown") return 0;
     if (scenario == "bands") {
@@ -155,17 +160,28 @@ int main(int argc, char** argv) {
             display.UpdateStatusBar(false);
             assert(display.battery.text != "?" && !display.battery.text.empty());
             assert(display.battery.text != MATERIAL_SYMBOLS_BATTERY_ANDROID_FRAME_BOLT);
-            assert(display.battery.color == display.theme.text_color());
+            assert(display.battery.color == (band == BatteryBand::ThreeBars ? 0x66DD66 :
+                band == BatteryBand::OneBar ? 0xFF5252 : 0xFFFFFF));
             assert(display.battery.font == display.theme.icon_font()->font());
             icons.push_back(display.battery.text);
         }
         assert(icons[0] != icons[1] && icons[1] != icons[2] && icons[0] != icons[2]);
+        for (auto state : {BatteryState::High, BatteryState::Normal, BatteryState::Low, BatteryState::Critical}) {
+            board.battery = {true, state, BatteryBand::ThreeBars};
+            display.UpdateStatusBar(false);
+            const int expected = state == BatteryState::High ? 0x66DD66 :
+                state == BatteryState::Normal ? 0xFFFFFF : 0xFF5252;
+            assert(display.battery.color == expected);
+            display.theme.color = 0xFFFFFF; // light theme text also white must retain dark backing
+            display.ApplyBatteryStatusStyle(&display.theme);
+            assert(display.battery.color == expected);
+        }
         board.battery = {true, BatteryState::Low, BatteryBand::OneBar};
         display.UpdateStatusBar(false);
-        assert(display.battery.color == lv_palette_main(LV_PALETTE_RED));
+        assert(display.battery.color == 0xFF5252);
         board.battery = {true, BatteryState::Unknown, BatteryBand::ThreeBars};
         display.UpdateStatusBar(false);
-        assert(display.battery.text == "?" && display.battery.color == display.theme.text_color());
+        assert(display.battery.text == "?" && display.battery.color == 0x999999);
         board.battery = {true, BatteryState::Normal, BatteryBand::Unknown};
         display.UpdateStatusBar(false);
         assert(display.battery.text == "?");
@@ -459,7 +475,7 @@ struct LvglDisplay : Display {
     lv_display_t* display_ = nullptr;
     void* pm_lock_ = nullptr;
     HostTimer* notification_timer_ = new HostTimer;
-    bool battery_status_supported_ = false, battery_status_unknown_ = true, battery_status_low_ = false;
+    bool battery_status_supported_ = false, battery_status_unknown_ = true, battery_status_low_ = false, battery_status_high_ = false;
     bool home_status_is_icon_ = false;
     const char* battery_icon_ = nullptr;
     const char* network_icon_ = nullptr;
@@ -571,7 +587,7 @@ void check_default_layout() {
     assert(lv_obj_get_style_text_font(ui.volume_label_, LV_PART_MAIN) == dark.text_font()->font());
     assert(lv_color_eq(lv_obj_get_style_text_color(ui.volume_label_, LV_PART_MAIN), dark.text_color()));
     assert(lv_obj_get_style_text_font(ui.battery_label_, LV_PART_MAIN) == dark.text_font()->font());
-    assert(lv_color_eq(lv_obj_get_style_text_color(ui.battery_label_, LV_PART_MAIN), dark.text_color()));
+    assert(lv_color_eq(lv_obj_get_style_text_color(ui.battery_label_, LV_PART_MAIN), lv_color_hex(0x999999)));
     ui.SetChatMessage("assistant", "short");
     lv_obj_update_layout(lv_screen_active());
     assert(lv_obj_get_height(ui.status_label_) >= dark.text_font()->font()->line_height);

@@ -5,7 +5,12 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 
+#include <cstdio>
+
 #include "esp_adc/adc_cali_scheme.h"
+#if CONFIG_HOME_LOCAL_LOGS
+#include "home_local_log.h"
+#endif
 
 namespace {
 constexpr char kTag[] = "HomeBattery";
@@ -82,6 +87,8 @@ bool HomeBatteryStatus::Start(gpio_num_t pin) {
     stop_requested_.store(false);
     failure_reported_ = false;
     logged_band_ = BatteryBand::Unknown;
+    logged_state_ = BatteryState::Unknown;
+    diagnostic_recorded_ = false;
     portENTER_CRITICAL(&state_lock_);
     running_ = true;
     portEXIT_CRITICAL(&state_lock_);
@@ -165,7 +172,25 @@ void HomeBatteryStatus::SampleOnce() {
                  BatteryBandName(status.band), failure_reported_ ? " (recovered)" : "");
         failure_reported_ = false;
     }
+#if CONFIG_HOME_LOCAL_LOGS
+    const auto now_us = esp_timer_get_time();
+    if (!diagnostic_recorded_ || status.band != logged_band_ || status.state != logged_state_ ||
+        now_us < last_diagnostic_us_ || now_us - last_diagnostic_us_ >= 60000000) {
+        char detail[128];
+        if (status.state == BatteryState::Unknown) {
+            snprintf(detail, sizeof(detail), "mv=unknown band=unknown state=unknown");
+        } else {
+            snprintf(detail, sizeof(detail), "mv=%d band=%s state=%s", median_mv,
+                     BatteryBandName(status.band) ? BatteryBandName(status.band) : "unknown",
+                     BatteryStateName(status.state));
+        }
+        HomeLocalLog::GetInstance().Record("battery", "adc", 0, detail);
+        last_diagnostic_us_ = now_us;
+        diagnostic_recorded_ = true;
+    }
+#endif
     logged_band_ = status.band;
+    logged_state_ = status.state;
 }
 
 void HomeBatteryStatus::CleanupAdc() {

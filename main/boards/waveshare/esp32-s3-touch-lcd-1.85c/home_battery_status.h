@@ -52,6 +52,9 @@ private:
     bool running_ = false;           // Protected by state_lock_, like filter_.
     bool failure_reported_ = false;  // Sampling task only.
     BatteryBand logged_band_ = BatteryBand::Unknown;
+    BatteryState logged_state_ = BatteryState::Unknown;
+    bool diagnostic_recorded_ = false;
+    int64_t last_diagnostic_us_ = 0;
 
     static void TaskEntry(void* context);
     SemaphoreHandle_t Run();
