@@ -20,6 +20,9 @@ WebsocketProtocol::~WebsocketProtocol() {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         // Destruction is intentional retirement, just like an explicit close.
         AdvanceChannelToken();
+#if CONFIG_HOME_LOCAL_LOGS
+        EndAudioDiagnostics();
+#endif
         health_channel_token_ = 0;
         media_started_ = false;
         awaiting_hello_ = false;
@@ -39,18 +42,32 @@ bool WebsocketProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
     std::shared_ptr<WebSocket> websocket;
     ChannelToken source_token;
     int version;
+#if CONFIG_HOME_LOCAL_LOGS
+    std::shared_ptr<TransportAudioDiagnostics> diagnostic;
+#endif
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         websocket = websocket_;
         source_token = health_channel_token_;
         version = version_;
+#if CONFIG_HOME_LOCAL_LOGS
+        diagnostic = AudioDiagnostics();
+#endif
     }
     if (websocket == nullptr || !websocket->IsConnected()) {
+#if CONFIG_HOME_LOCAL_LOGS
+        if (diagnostic)
+            diagnostic->Uplink(false);
+#endif
         return false;
     }
 
     const auto send_binary = [&](const void* data, size_t size) {
         const bool sent = websocket->Send(data, size, true);
+#if CONFIG_HOME_LOCAL_LOGS
+        if (diagnostic)
+            diagnostic->Uplink(sent);
+#endif
         if (!sent) {
             // Never attach a blocking old send's failure to the current channel.
             EmitHealthEvent(
@@ -131,6 +148,9 @@ void WebsocketProtocol::CloseAudioChannel(bool send_goodbye) {
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         token = AdvanceChannelToken();
+#if CONFIG_HOME_LOCAL_LOGS
+        EndAudioDiagnostics();
+#endif
         retired_token = health_channel_token_;
         retired_media = media_started_;
         health_channel_token_ = 0;
@@ -154,9 +174,15 @@ bool WebsocketProtocol::OpenAudioChannel() {
     ChannelToken retired_token;
     bool retired_media;
     std::shared_ptr<WebSocket> previous_websocket;
+#if CONFIG_HOME_LOCAL_LOGS
+    std::shared_ptr<TransportAudioDiagnostics> diagnostic;
+#endif
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         token = AdvanceChannelToken();
+#if CONFIG_HOME_LOCAL_LOGS
+        diagnostic = BeginAudioDiagnostics(token, "websocket");
+#endif
         retired_token = health_channel_token_;
         retired_media = media_started_;
         health_channel_token_ = token;
@@ -209,8 +235,21 @@ bool WebsocketProtocol::OpenAudioChannel() {
     websocket->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
     websocket->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
 
-    websocket->OnData([this, token, version = version_](const char* data, size_t len, bool binary) {
+    websocket->OnData([this, token, version = version_
+#if CONFIG_HOME_LOCAL_LOGS
+                       ,
+                       diagnostic
+#endif
+    ](const char* data, size_t len, bool binary) {
+#if CONFIG_HOME_LOCAL_LOGS
+        if (binary && diagnostic)
+            diagnostic->Count(TransportAudioDiagnostics::RawAudio);
+#endif
         if (token != channel_token()) {
+#if CONFIG_HOME_LOCAL_LOGS
+            if (binary && diagnostic)
+                diagnostic->Count(TransportAudioDiagnostics::OldChannel);
+#endif
             return;
         }
         if (binary) {
@@ -219,6 +258,10 @@ bool WebsocketProtocol::OpenAudioChannel() {
                 {
                     std::lock_guard<std::mutex> lock(channel_mutex_);
                     if (token != channel_token()) {
+#if CONFIG_HOME_LOCAL_LOGS
+                        if (diagnostic)
+                            diagnostic->Count(TransportAudioDiagnostics::OldChannel);
+#endif
                         return;
                     }
                     packet->sample_rate = server_sample_rate_;
@@ -228,6 +271,10 @@ bool WebsocketProtocol::OpenAudioChannel() {
                 size_t payload_size = len;
                 if (version == 2) {
                     if (len < sizeof(BinaryProtocol2)) {
+#if CONFIG_HOME_LOCAL_LOGS
+                        if (diagnostic)
+                            diagnostic->Count(TransportAudioDiagnostics::FormatRejected);
+#endif
                         return;
                     }
                     BinaryProtocol2 header;
@@ -236,10 +283,18 @@ bool WebsocketProtocol::OpenAudioChannel() {
                     payload_size = ntohl(header.payload_size);
                     payload += sizeof(header);
                     if (payload_size > len - sizeof(header)) {
+#if CONFIG_HOME_LOCAL_LOGS
+                        if (diagnostic)
+                            diagnostic->Count(TransportAudioDiagnostics::FormatRejected);
+#endif
                         return;
                     }
                 } else if (version == 3) {
                     if (len < sizeof(BinaryProtocol3)) {
+#if CONFIG_HOME_LOCAL_LOGS
+                        if (diagnostic)
+                            diagnostic->Count(TransportAudioDiagnostics::FormatRejected);
+#endif
                         return;
                     }
                     BinaryProtocol3 header;
@@ -247,11 +302,24 @@ bool WebsocketProtocol::OpenAudioChannel() {
                     payload_size = ntohs(header.payload_size);
                     payload += sizeof(header);
                     if (payload_size > len - sizeof(header)) {
+#if CONFIG_HOME_LOCAL_LOGS
+                        if (diagnostic)
+                            diagnostic->Count(TransportAudioDiagnostics::FormatRejected);
+#endif
                         return;
                     }
                 }
                 packet->payload.assign(payload, payload + payload_size);
+#if CONFIG_HOME_LOCAL_LOGS
+                if (diagnostic)
+                    diagnostic->Count(TransportAudioDiagnostics::Delivered);
+#endif
                 on_incoming_audio_(std::move(packet), token);
+            } else {
+#if CONFIG_HOME_LOCAL_LOGS
+                if (diagnostic)
+                    diagnostic->Count(TransportAudioDiagnostics::NoConsumer);
+#endif
             }
         } else {
             // Parse JSON data
@@ -262,6 +330,9 @@ bool WebsocketProtocol::OpenAudioChannel() {
                     ParseServerHello(root, token);
                 } else {
                     if (on_incoming_json_ != nullptr) {
+#if CONFIG_HOME_LOCAL_LOGS
+                        DiagnoseIncomingJson(root, diagnostic);
+#endif
                         on_incoming_json_(root, token);
                     }
                 }
@@ -306,6 +377,9 @@ bool WebsocketProtocol::OpenAudioChannel() {
             awaiting_hello_ = false;
             hello_valid_ = false;
             closed_token = AdvanceChannelToken();
+#if CONFIG_HOME_LOCAL_LOGS
+            EndAudioDiagnostics();
+#endif
         }
         EmitHealthEvent({media_started ? HealthStage::Media : HealthStage::Handshake,
                          HealthOutcome::Failed, token, token});

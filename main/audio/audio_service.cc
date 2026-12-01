@@ -237,6 +237,9 @@ void AudioService::Start() {
 void AudioService::Stop() {
     esp_timer_stop(audio_power_timer_);
     service_stopped_.store(true);
+#if CONFIG_HOME_LOCAL_LOGS
+    DiagnoseConversationCancel("service_stop");
+#endif
     CancelLocalSound();
     ResetCapture();
     xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
@@ -246,6 +249,15 @@ void AudioService::Stop() {
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         ++playback_generation_;
+#if CONFIG_HOME_LOCAL_LOGS
+        conversation_diagnostics_.Reset(playback_generation_);
+        audio_decode_queue_.for_each([this](const QueuedAudioPacket& packet) {
+            conversation_diagnostics_.Clear(packet.diagnostic_round, false);
+        });
+        audio_playback_queue_.for_each([this](const AudioTask& task) {
+            conversation_diagnostics_.Clear(task.diagnostic_round, true);
+        });
+#endif
         RemoveLocalSoundPacketsLocked(local_sound_active_generation_.load());
         audio_encode_queue_.clear();
         audio_decode_queue_.clear();
@@ -511,8 +523,10 @@ void AudioService::AudioOutputTask() {
 #if CONFIG_HOME_LOCAL_LOGS
         const bool conversation_output = task.source_channel_token != 0 &&
                                          task.log_interaction_id != 0 && task.playback_id == 0;
-        if (conversation_output && codec_->SupportsCheckedOutput()) {
-            const bool written = codec_->OutputDataChecked(task.pcm);
+        const bool checked_output = conversation_output && codec_->SupportsCheckedOutput();
+        bool written = false;
+        if (checked_output) {
+            written = codec_->OutputDataChecked(task.pcm);
             if (written && (!conversation_output_started ||
                             conversation_output_generation != task.playback_generation)) {
                 conversation_output_started = true;
@@ -537,6 +551,9 @@ void AudioService::AudioOutputTask() {
 
         bool notify_drained = false;
         lock.lock();
+#if CONFIG_HOME_LOCAL_LOGS
+        conversation_diagnostics_.Write(task.diagnostic_round, checked_output, written);
+#endif
 #if CONFIG_USE_SERVER_AEC
         /* Record the timestamp for server AEC */
         if (task.timestamp > 0) {
@@ -593,6 +610,7 @@ void AudioService::OpusCodecTask() {
 #if CONFIG_HOME_LOCAL_LOGS
             task.source_channel_token = packet->source_channel_token;
             task.log_interaction_id = packet->log_interaction_id;
+            task.diagnostic_round = packet.diagnostic_round;
 #endif
 
             SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
@@ -640,9 +658,15 @@ void AudioService::OpusCodecTask() {
             lock.lock();
             uint64_t decoded_source_token = 0;
             uint64_t decoded_source_request = 0;
-            if (decoded && generation == playback_generation_ && !service_stopped_.load() &&
-                (task.local_sound_generation == 0 ||
-                 IsLocalSoundCurrentLocked(task.local_sound_generation))) {
+            const bool committed = decoded && generation == playback_generation_ &&
+                                   !service_stopped_.load() &&
+                                   (task.local_sound_generation == 0 ||
+                                    IsLocalSoundCurrentLocked(task.local_sound_generation));
+#if CONFIG_HOME_LOCAL_LOGS
+            conversation_diagnostics_.Decode(task.diagnostic_round, decoded, task.pcm.empty(),
+                                             committed);
+#endif
+            if (committed) {
                 if (!task.pcm.empty() && task.local_sound_generation == 0 &&
                     packet->playback_id == 0) {
                     decoded_source_token = packet->source_channel_token;
@@ -829,7 +853,8 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
     }
 }
 
-bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait) {
+bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait,
+                                           uint32_t diagnostic_round) {
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
     const uint32_t generation = playback_generation_;
     if (audio_decode_queue_.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
@@ -839,14 +864,27 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
                        audio_decode_queue_.size() < MAX_DECODE_PACKETS_IN_QUEUE;
             });
         } else {
+#if CONFIG_HOME_LOCAL_LOGS
+            conversation_diagnostics_.Enqueue(diagnostic_round, false);
+#endif
             return false;
         }
     }
     if (service_stopped_.load() || generation != playback_generation_) {
+#if CONFIG_HOME_LOCAL_LOGS
+        conversation_diagnostics_.Enqueue(diagnostic_round, false);
+#endif
         return false;
     }
     playback_drained_notified_ = false;
-    audio_decode_queue_.push_back(std::move(packet));
+    QueuedAudioPacket queued(std::move(packet));
+#if CONFIG_HOME_LOCAL_LOGS
+    queued.diagnostic_round = diagnostic_round;
+    conversation_diagnostics_.Enqueue(diagnostic_round, true);
+#else
+    (void)diagnostic_round;
+#endif
+    audio_decode_queue_.push_back(std::move(queued));
     audio_queue_cv_.notify_all();
     return true;
 }
@@ -1137,7 +1175,12 @@ void AudioService::EnableDeviceAec(bool enable) {
     }
 }
 
-void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) { callbacks_ = callbacks; }
+void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) {
+    callbacks_ = callbacks;
+#if CONFIG_HOME_LOCAL_LOGS
+    conversation_diagnostics_.on_summary = callbacks.on_conversation_diagnostic;
+#endif
+}
 
 bool AudioService::TryPlayLocalSound(std::string_view sound, uint32_t id) {
     if (id == 0 || sound.empty() || sound.size() > kLocalSoundMaxBytes || codec_ == nullptr ||
@@ -1441,6 +1484,15 @@ void AudioService::ResetDecoder() {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         CancelLocalSound();
         ++playback_generation_;
+#if CONFIG_HOME_LOCAL_LOGS
+        conversation_diagnostics_.Reset(playback_generation_);
+        audio_decode_queue_.for_each([this](const QueuedAudioPacket& packet) {
+            conversation_diagnostics_.Clear(packet.diagnostic_round, false);
+        });
+        audio_playback_queue_.for_each([this](const AudioTask& task) {
+            conversation_diagnostics_.Clear(task.diagnostic_round, true);
+        });
+#endif
         RemoveLocalSoundPacketsLocked(local_sound_active_generation_.load());
         std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
         if (opus_decoder_ != nullptr) {

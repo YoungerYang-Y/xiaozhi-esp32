@@ -62,6 +62,9 @@ MqttProtocol::~MqttProtocol() {
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         AdvanceChannelToken();
+#if CONFIG_HOME_LOCAL_LOGS
+        EndAudioDiagnostics();
+#endif
         ++channel_generation_;
         probe_channel_.reset();
         udp = std::move(udp_);
@@ -171,6 +174,9 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
         ChannelToken token;
         uint64_t generation;
         std::string current_session;
+#if CONFIG_HOME_LOCAL_LOGS
+        std::shared_ptr<TransportAudioDiagnostics> diagnostic;
+#endif
         {
             std::lock_guard<std::mutex> lock(channel_mutex_);
             if (attempt != control_attempt_.load()) {
@@ -179,6 +185,9 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
             token = channel_token();
             generation = channel_generation_;
             current_session = session_id();
+#if CONFIG_HOME_LOCAL_LOGS
+            diagnostic = AudioDiagnostics();
+#endif
         }
         cJSON* root = cJSON_Parse(payload.c_str());
         if (root == nullptr) {
@@ -221,10 +230,17 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
             // Missing IDs retain compatibility, including MCP connection warmup.
             if (conversation && cJSON_IsString(session_id) && session_id->valuestring[0] != '\0' &&
                 current_session != session_id->valuestring) {
+#if CONFIG_HOME_LOCAL_LOGS
+                if (diagnostic)
+                    diagnostic->Count(TransportAudioDiagnostics::ControlOldSession);
+#endif
                 ESP_LOGD(TAG, "Ignoring conversation message from another session");
             } else
 #endif
             {
+#if CONFIG_HOME_LOCAL_LOGS
+                DiagnoseIncomingJson(root, diagnostic);
+#endif
                 on_incoming_json_(root, token);
             }
         }
@@ -309,13 +325,27 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
     uint32_t sequence;
     ChannelToken source_token;
     bool probe_enabled;
+#if CONFIG_HOME_LOCAL_LOGS
+    std::shared_ptr<TransportAudioDiagnostics> diagnostic;
+#endif
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
+#if CONFIG_HOME_LOCAL_LOGS
+        diagnostic = AudioDiagnostics();
+#endif
         if (udp_ == nullptr) {
+#if CONFIG_HOME_LOCAL_LOGS
+            if (diagnostic)
+                diagnostic->Uplink(false);
+#endif
             return false;
         }
         if (aes_nonce_.size() != kAudioHeaderSize || packet->payload.size() > UINT16_MAX) {
             ESP_LOGE(TAG, "Invalid AES nonce or audio payload length: %zu", packet->payload.size());
+#if CONFIG_HOME_LOCAL_LOGS
+            if (diagnostic)
+                diagnostic->Uplink(false);
+#endif
             return false;
         }
         udp = udp_;
@@ -338,6 +368,10 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
     if (!CryptAesCtr(reinterpret_cast<const uint8_t*>(packet->payload.data()),
                      packet->payload.size(), reinterpret_cast<const uint8_t*>(nonce.data()),
                      reinterpret_cast<uint8_t*>(&encrypted[nonce.size()]))) {
+#if CONFIG_HOME_LOCAL_LOGS
+        if (diagnostic)
+            diagnostic->Uplink(false);
+#endif
         ESP_LOGE(TAG, "Failed to encrypt audio data");
         EmitHealthEvent(
             {HealthStage::Media, HealthOutcome::Failed, source_token, source_token, probe_enabled});
@@ -346,6 +380,10 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
 
     // Send without holding channel_mutex_ (see above).
     const bool sent = udp->Send(encrypted) > 0;
+#if CONFIG_HOME_LOCAL_LOGS
+    if (diagnostic)
+        diagnostic->Uplink(sent);
+#endif
     if (!sent) {
         // The socket may belong to a channel retired while this blocking send ran.
         // Only the identity-bearing evidence is safe; do not SetError on a new channel.
@@ -373,6 +411,9 @@ void MqttProtocol::CloseAudioChannelForGeneration(bool send_goodbye,
             return;
         }
         token = AdvanceChannelToken();
+#if CONFIG_HOME_LOCAL_LOGS
+        EndAudioDiagnostics();
+#endif
         retired_token = health_channel_token_;
         retired_media = media_started_;
         retired_probe = probe_channel_ != nullptr;
@@ -420,9 +461,15 @@ bool MqttProtocol::OpenAudioChannel() {
     bool retired_probe;
     uint64_t generation;
     std::shared_ptr<Udp> previous_udp;
+#if CONFIG_HOME_LOCAL_LOGS
+    std::shared_ptr<TransportAudioDiagnostics> diagnostic;
+#endif
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         token = AdvanceChannelToken();
+#if CONFIG_HOME_LOCAL_LOGS
+        diagnostic = BeginAudioDiagnostics(token, "mqtt_udp");
+#endif
         retired_token = health_channel_token_;
         retired_media = media_started_;
         retired_probe = probe_channel_ != nullptr;
@@ -521,7 +568,22 @@ bool MqttProtocol::OpenAudioChannel() {
             return false;
         }
     }
-    udp->OnMessage([this, generation, probe, token](const std::string& data) {
+    udp->OnMessage([this, generation, probe, token
+#if CONFIG_HOME_LOCAL_LOGS
+                    ,
+                    diagnostic
+#endif
+    ](const std::string& data) {
+#if CONFIG_HOME_LOCAL_LOGS
+        const bool is_probe = !data.empty() && static_cast<uint8_t>(data[0]) == 0x03;
+        if (diagnostic) {
+            diagnostic->Count(is_probe ? TransportAudioDiagnostics::ProbeReceived
+                                       : TransportAudioDiagnostics::RawAudio);
+            if (is_probe && token != channel_token()) {
+                diagnostic->Count(TransportAudioDiagnostics::ProbeOldChannel);
+            }
+        }
+#endif
         // Record/claim PONG reception before any channel-lock wait. ReceivePong
         // checks the captured channel identity under that lock, including after
         // close/reopen, so the audio generation gate must not precede it.
@@ -534,6 +596,10 @@ bool MqttProtocol::OpenAudioChannel() {
         {
             std::lock_guard<std::mutex> lock(channel_mutex_);
             if (generation != channel_generation_ || token != channel_token()) {
+#if CONFIG_HOME_LOCAL_LOGS
+                if (diagnostic)
+                    diagnostic->Count(TransportAudioDiagnostics::OldChannel);
+#endif
                 return;
             }
         }
@@ -544,10 +610,18 @@ bool MqttProtocol::OpenAudioChannel() {
          */
         constexpr size_t kAudioHeaderSize = 16;
         if (data.size() < kAudioHeaderSize) {
+#if CONFIG_HOME_LOCAL_LOGS
+            if (diagnostic)
+                diagnostic->Count(TransportAudioDiagnostics::FormatRejected);
+#endif
             ESP_LOGE(TAG, "Invalid audio packet size: %zu", data.size());
             return;
         }
         if (static_cast<uint8_t>(data[0]) != 0x01) {
+#if CONFIG_HOME_LOCAL_LOGS
+            if (diagnostic)
+                diagnostic->Count(TransportAudioDiagnostics::FormatRejected);
+#endif
             ESP_LOGE(TAG, "Invalid audio packet type: %x", static_cast<uint8_t>(data[0]));
             return;
         }
@@ -561,6 +635,10 @@ bool MqttProtocol::OpenAudioChannel() {
         timestamp = ntohl(timestamp);
         sequence = ntohl(sequence);
         if (data.size() != kAudioHeaderSize + payload_len) {
+#if CONFIG_HOME_LOCAL_LOGS
+            if (diagnostic)
+                diagnostic->Count(TransportAudioDiagnostics::FormatRejected);
+#endif
             ESP_LOGE(TAG, "Audio payload length mismatch: header=%u, datagram=%zu",
                      static_cast<unsigned>(payload_len), data.size() - kAudioHeaderSize);
             return;
@@ -570,11 +648,22 @@ bool MqttProtocol::OpenAudioChannel() {
             std::lock_guard<std::mutex> lock(channel_mutex_);
             if (generation != channel_generation_ || token != channel_token() ||
                 sequence <= remote_sequence_) {
+#if CONFIG_HOME_LOCAL_LOGS
+                if (diagnostic)
+                    diagnostic->Count(generation != channel_generation_ || token != channel_token()
+                                          ? TransportAudioDiagnostics::OldChannel
+                                          : TransportAudioDiagnostics::SequenceRejected);
+#endif
                 ESP_LOGW(TAG, "Received duplicate/old audio sequence: %lu, last: %lu", sequence,
                          remote_sequence_);
                 return;
             }
             if (sequence != remote_sequence_ + 1) {
+#if CONFIG_HOME_LOCAL_LOGS
+                if (diagnostic)
+                    diagnostic->Count(TransportAudioDiagnostics::SequenceGap);
+#endif
+
                 ESP_LOGW(TAG, "Received audio packet with wrong sequence: %lu, expected: %lu",
                          sequence, remote_sequence_ + 1);
             }
@@ -592,6 +681,10 @@ bool MqttProtocol::OpenAudioChannel() {
         packet->payload.resize(decrypted_size);
         if (!CryptAesCtr(encrypted, decrypted_size, nonce,
                          reinterpret_cast<uint8_t*>(packet->payload.data()))) {
+#if CONFIG_HOME_LOCAL_LOGS
+            if (diagnostic)
+                diagnostic->Count(TransportAudioDiagnostics::DecryptRejected);
+#endif
             ESP_LOGE(TAG, "Failed to decrypt audio data");
             EmitHealthEvent(
                 {HealthStage::Media, HealthOutcome::Failed, token, token, probe != nullptr});
@@ -601,13 +694,28 @@ bool MqttProtocol::OpenAudioChannel() {
             std::lock_guard<std::mutex> lock(channel_mutex_);
             if (generation != channel_generation_ || token != channel_token() ||
                 sequence <= remote_sequence_) {
+#if CONFIG_HOME_LOCAL_LOGS
+                if (diagnostic)
+                    diagnostic->Count(generation != channel_generation_ || token != channel_token()
+                                          ? TransportAudioDiagnostics::OldChannel
+                                          : TransportAudioDiagnostics::SequenceRejected);
+#endif
                 return;
             }
             remote_sequence_ = sequence;
             last_incoming_time_ = std::chrono::steady_clock::now();
         }
         if (on_incoming_audio_ != nullptr) {
+#if CONFIG_HOME_LOCAL_LOGS
+            if (diagnostic)
+                diagnostic->Count(TransportAudioDiagnostics::Delivered);
+#endif
             on_incoming_audio_(std::move(packet), token);
+        } else {
+#if CONFIG_HOME_LOCAL_LOGS
+            if (diagnostic)
+                diagnostic->Count(TransportAudioDiagnostics::NoConsumer);
+#endif
         }
     });
 

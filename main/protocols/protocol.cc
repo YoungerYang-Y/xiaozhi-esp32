@@ -5,6 +5,73 @@
 
 #define TAG "Protocol"
 
+#if CONFIG_HOME_LOCAL_LOGS
+#include <esp_timer.h>
+#include <cstdio>
+#include <cstring>
+#include "home_local_log.h"
+
+std::shared_ptr<TransportAudioDiagnostics> Protocol::BeginAudioDiagnostics(ChannelToken token,
+                                                                           const char* transport) {
+    std::shared_ptr<TransportAudioDiagnostics> diagnostic;
+    if (!recovery_probe_) {
+        diagnostic = std::make_shared<TransportAudioDiagnostics>(
+            token, transport, esp_timer_get_time,
+            [](const TransportAudioDiagnostics::Snapshot& s, const char* reason) {
+                char text[512];
+                snprintf(
+                    text, sizeof(text),
+                    "ch=%llu r=%lu why=%s raw=%lu ok=%lu fmt=%lu seq=%lu gap=%lu crypt=%lu "
+                    "old=%lu cb=%lu probe=%lu probe_old=%lu ctl_old=%lu up=%lu upfail=%lu "
+                    "base=%lld rx0=%lld up0=%lld det0=%lld det1=%lld detok=%u "
+                    "tts0=%lld start=%lld stop=%lld",
+                    static_cast<unsigned long long>(s.channel), static_cast<unsigned long>(s.round),
+                    reason,
+                    static_cast<unsigned long>(s.counts[TransportAudioDiagnostics::RawAudio]),
+                    static_cast<unsigned long>(s.counts[TransportAudioDiagnostics::Delivered]),
+                    static_cast<unsigned long>(s.counts[TransportAudioDiagnostics::FormatRejected]),
+                    static_cast<unsigned long>(
+                        s.counts[TransportAudioDiagnostics::SequenceRejected]),
+                    static_cast<unsigned long>(s.counts[TransportAudioDiagnostics::SequenceGap]),
+                    static_cast<unsigned long>(
+                        s.counts[TransportAudioDiagnostics::DecryptRejected]),
+                    static_cast<unsigned long>(s.counts[TransportAudioDiagnostics::OldChannel]),
+                    static_cast<unsigned long>(s.counts[TransportAudioDiagnostics::NoConsumer]),
+                    static_cast<unsigned long>(s.counts[TransportAudioDiagnostics::ProbeReceived]),
+                    static_cast<unsigned long>(
+                        s.counts[TransportAudioDiagnostics::ProbeOldChannel]),
+                    static_cast<unsigned long>(
+                        s.counts[TransportAudioDiagnostics::ControlOldSession]),
+                    static_cast<unsigned long>(s.uplink_ok),
+                    static_cast<unsigned long>(s.uplink_failed), static_cast<long long>(s.base_ms),
+                    static_cast<long long>(s.first_raw_ms),
+                    static_cast<long long>(s.first_uplink_ms),
+                    static_cast<long long>(s.detect_begin_ms),
+                    static_cast<long long>(s.detect_end_ms), unsigned(s.detect_ok),
+                    static_cast<long long>(s.first_tts_ms), static_cast<long long>(s.tts_start_ms),
+                    static_cast<long long>(s.tts_stop_ms));
+                HomeLocalLog::GetInstance().Record("protocol_audio", s.transport, 0, text);
+            });
+    }
+    audio_diagnostics_.store(diagnostic);
+    return diagnostic;
+}
+
+void Protocol::DiagnoseIncomingJson(const cJSON* root,
+                                    const std::shared_ptr<TransportAudioDiagnostics>& diagnostic) {
+    if (!diagnostic)
+        return;
+    const auto type = cJSON_GetObjectItem(root, "type");
+    const auto state = cJSON_GetObjectItem(root, "state");
+    if (cJSON_IsString(type) && strcmp(type->valuestring, "tts") == 0 && cJSON_IsString(state)) {
+        if (strcmp(state->valuestring, "start") == 0)
+            diagnostic->Tts(true);
+        else if (strcmp(state->valuestring, "stop") == 0)
+            diagnostic->Tts(false);
+    }
+}
+#endif
+
 void Protocol::AddClientCapabilities(cJSON* root, bool include_text_font) {
     auto capability = Assets::GetInstance().text_font_capability();
     auto features = cJSON_AddObjectToObject(root, "features");
@@ -107,7 +174,17 @@ void Protocol::SendWakeWordDetected(const std::string& wake_word) {
     std::string json = "{\"session_id\":\"" + session_id() +
                        "\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"" + wake_word +
                        "\"}";
+#if CONFIG_HOME_LOCAL_LOGS
+    // 记录本次调用原通道与 API 起止时刻；成功不代表服务端收到 detect。
+    auto diagnostic = AudioDiagnostics();
+    if (diagnostic)
+        diagnostic->DetectBegin();
+    const bool sent = SendText(json);
+    if (diagnostic)
+        diagnostic->DetectEnd(sent);
+#else
     SendText(json);
+#endif
 }
 
 void Protocol::SendStartListening(ListeningMode mode) {

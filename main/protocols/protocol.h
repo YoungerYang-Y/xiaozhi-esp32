@@ -1,6 +1,14 @@
 #ifndef PROTOCOL_H
 #define PROTOCOL_H
 
+#ifdef ESP_PLATFORM
+#include <sdkconfig.h>
+#endif
+
+#if CONFIG_HOME_LOCAL_LOGS
+#include "transport_audio_diagnostics.h"
+#endif
+
 #include <cJSON.h>
 #include <atomic>
 #include <chrono>
@@ -107,6 +115,16 @@ public:
     virtual void SendMcpMessage(const std::string& message);
 
 protected:
+#if CONFIG_HOME_LOCAL_LOGS
+    std::shared_ptr<TransportAudioDiagnostics> BeginAudioDiagnostics(ChannelToken token,
+                                                                     const char* transport);
+    std::shared_ptr<TransportAudioDiagnostics> AudioDiagnostics() const {
+        return audio_diagnostics_.load();
+    }
+    void EndAudioDiagnostics() { audio_diagnostics_.store({}); }
+    static void DiagnoseIncomingJson(const cJSON* root,
+                                     const std::shared_ptr<TransportAudioDiagnostics>& diagnostic);
+#endif
     bool recovery_probe_ = false;
     std::function<void(const cJSON* root, ChannelToken)> on_incoming_json_;
     std::function<void(std::unique_ptr<AudioStreamPacket> packet, ChannelToken)> on_incoming_audio_;
@@ -139,6 +157,9 @@ protected:
     virtual bool IsTimeout() const;
 
 private:
+#if CONFIG_HOME_LOCAL_LOGS
+    std::atomic<std::shared_ptr<TransportAudioDiagnostics>> audio_diagnostics_;
+#endif
     inline static std::atomic<ChannelToken> next_channel_token_{0};
     std::atomic<ChannelToken> channel_token_{0};
     mutable std::mutex session_mutex_;

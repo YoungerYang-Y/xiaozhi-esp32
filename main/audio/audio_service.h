@@ -25,6 +25,9 @@
 #include "fixed_queue.h"
 #include "ogg_demuxer.h"
 #include "protocol.h"
+#if CONFIG_HOME_LOCAL_LOGS
+#include "conversation_audio_diagnostics.h"
+#endif
 
 /*
  * There are two types of audio data flow:
@@ -110,6 +113,7 @@ struct AudioServiceCallbacks {
     std::function<void(uint64_t source_channel_token, uint64_t log_interaction_id,
                        uint32_t playback_generation)>
         on_conversation_output_started;
+    std::function<void(const ConversationAudioDiagnostics::Summary&)> on_conversation_diagnostic;
 #endif
 };
 
@@ -131,6 +135,7 @@ struct AudioTask {
 #if CONFIG_HOME_LOCAL_LOGS
     uint64_t source_channel_token = 0;
     uint64_t log_interaction_id = 0;
+    uint32_t diagnostic_round = 0;
 #endif
 };
 
@@ -138,6 +143,9 @@ struct AudioTask {
 struct QueuedAudioPacket {
     std::unique_ptr<AudioStreamPacket> packet;
     uint32_t local_sound_generation = 0;
+#if CONFIG_HOME_LOCAL_LOGS
+    uint32_t diagnostic_round = 0;
+#endif
     QueuedAudioPacket(std::unique_ptr<AudioStreamPacket> value, uint32_t generation = 0)
         : packet(std::move(value)), local_sound_generation(generation) {}
     AudioStreamPacket* operator->() const { return packet.get(); }
@@ -192,7 +200,32 @@ public:
 
     void SetCallbacks(AudioServiceCallbacks& callbacks);
 
-    bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
+    bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false,
+                                 uint32_t diagnostic_round = 0);
+#if CONFIG_HOME_LOCAL_LOGS
+    uint32_t DiagnoseConversationStart(uint64_t channel, uint64_t interaction) {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        return conversation_diagnostics_.Start(channel, interaction, playback_generation_);
+    }
+    uint32_t DiagnoseConversationReceive(uint64_t channel, uint64_t interaction, bool current,
+                                         bool speaking) {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        return conversation_diagnostics_.Receive(channel, interaction, playback_generation_,
+                                                 current, speaking);
+    }
+    uint32_t DiagnoseConversationRound(uint64_t channel, uint64_t interaction) {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        return conversation_diagnostics_.CurrentId(channel, interaction);
+    }
+    void DiagnoseConversationEnd(uint32_t round, const char* reason) {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        conversation_diagnostics_.Close(round, reason);
+    }
+    void DiagnoseConversationCancel(const char* reason) {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        conversation_diagnostics_.Cancel(reason);
+    }
+#endif
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     void PlaySound(const std::string_view& sound);
     // At most one owned request (64 KiB, 10 seconds, 2000 packets). Returns
@@ -210,6 +243,9 @@ public:
 private:
     AudioCodec* codec_ = nullptr;
     AudioServiceCallbacks callbacks_;
+#if CONFIG_HOME_LOCAL_LOGS
+    ConversationAudioDiagnostics conversation_diagnostics_;
+#endif
     std::unique_ptr<AudioEngine> audio_engine_;
     std::unique_ptr<AudioDebugger> audio_debugger_;
     void* opus_encoder_ = nullptr;

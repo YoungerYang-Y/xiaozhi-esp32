@@ -1,4 +1,5 @@
 #include "application.h"
+#include <cstdio>
 #include "assets.h"
 #include "assets/lang_config.h"
 #include "audio_codec.h"
@@ -161,6 +162,28 @@ void Application::Initialize() {
                                                   uint32_t generation) {
         HomeLocalLog::GetInstance().Record("playback_output_started", "audio", interaction,
             "channel=" + std::to_string(token) + " generation=" + std::to_string(generation));
+    };
+    callbacks.on_conversation_diagnostic = [](const ConversationAudioDiagnostics::Summary& s) {
+        char detail[512];
+        snprintf(
+            detail, sizeof(detail),
+            "r=%lu ch=%llu gen=%lu/%lu end=%s start=%u rx=%lu pre=%lu state=%lu stale=%lu "
+            "enq=%lu qrej=%lu reset=%lu clr_opus=%lu clr_pcm=%lu dec=%lu fail=%lu empty=%lu "
+            "drop=%lu pcm=%lu wr_ok=%lu wr_fail=%lu unchecked=%lu pending=%lu",
+            static_cast<unsigned long>(s.round), static_cast<unsigned long long>(s.channel),
+            static_cast<unsigned long>(s.generation_first),
+            static_cast<unsigned long>(s.generation_last), s.reason, unsigned(s.started),
+            static_cast<unsigned long>(s.received), static_cast<unsigned long>(s.before_start),
+            static_cast<unsigned long>(s.state_rejected),
+            static_cast<unsigned long>(s.stale_rejected), static_cast<unsigned long>(s.enqueued),
+            static_cast<unsigned long>(s.queue_rejected), static_cast<unsigned long>(s.resets),
+            static_cast<unsigned long>(s.cleared_decode), static_cast<unsigned long>(s.cleared_pcm),
+            static_cast<unsigned long>(s.decoded), static_cast<unsigned long>(s.decode_failed),
+            static_cast<unsigned long>(s.empty_pcm), static_cast<unsigned long>(s.decode_discarded),
+            static_cast<unsigned long>(s.pcm_queued), static_cast<unsigned long>(s.write_ok),
+            static_cast<unsigned long>(s.write_failed),
+            static_cast<unsigned long>(s.write_unchecked), static_cast<unsigned long>(s.pending));
+        HomeLocalLog::GetInstance().Record("playback_diag", "audio", s.interaction, detail);
     };
 #endif
     callbacks.on_playback_progress = [this](uint32_t playback_id, uint32_t media_position_ms) {
@@ -1027,10 +1050,18 @@ void Application::InitializeProtocol() {
         std::lock_guard<std::mutex> lock(audio_receive_mutex_);
         if (callback_epoch != protocol_callback_epoch_.load() ||
             !IsConversationEventCurrent(token, ListeningPauseSequence())) {
+#if CONFIG_HOME_LOCAL_LOGS
+            audio_service_.DiagnoseConversationReceive(token, 0, false, false);
+#endif
             return;
         }
 #endif
-        if (GetDeviceState() == kDeviceStateSpeaking) {
+        const bool speaking = GetDeviceState() == kDeviceStateSpeaking;
+#if CONFIG_HOME_LOCAL_LOGS
+        const auto diagnostic_round = audio_service_.DiagnoseConversationReceive(
+            token, accepted_channel_intent_.load(), true, speaking);
+#endif
+        if (speaking) {
 #if CONFIG_HOME_LOCAL_LOGS
             packet->source_channel_token = token;
             // Cancellation may already have advanced the next global intent
@@ -1041,7 +1072,12 @@ void Application::InitializeProtocol() {
             packet->source_channel_token = token;
             packet->source_request_id = media_decode_request_.load();
 #endif
-            audio_service_.PushPacketToDecodeQueue(std::move(packet));
+            audio_service_.PushPacketToDecodeQueue(std::move(packet), false
+#if CONFIG_HOME_LOCAL_LOGS
+                                                   ,
+                                                   diagnostic_round
+#endif
+            );
         }
     });
 
@@ -1077,6 +1113,9 @@ void Application::InitializeProtocol() {
                 return;
             }
             intent = accepted_channel_intent_.load();
+#if CONFIG_HOME_LOCAL_LOGS
+            audio_service_.DiagnoseConversationCancel("channel_closed");
+#endif
             accepted_channel_token_.store(token);
             conversation_events_enabled_.store(false);
         }
@@ -1189,8 +1228,28 @@ void Application::InitializeProtocol() {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
-                Schedule([this, token, pause_sequence]() {
+#if CONFIG_HOME_LOCAL_LOGS
+                uint32_t diagnostic_round = 0;
+                {
+                    // 与接收/取消共用栅栏，旧 JSON 不能在取消后创建新统计轮。
+                    std::lock_guard<std::mutex> lock(audio_receive_mutex_);
+                    if (callback_epoch == protocol_callback_epoch_.load() &&
+                        IsConversationEventCurrent(token, pause_sequence)) {
+                        diagnostic_round = audio_service_.DiagnoseConversationStart(
+                            token, accepted_channel_intent_.load());
+                    }
+                }
+#endif
+                Schedule([this, token, pause_sequence
+#if CONFIG_HOME_LOCAL_LOGS
+                          ,
+                          diagnostic_round
+#endif
+                ]() {
                     if (!IsConversationEventCurrent(token, pause_sequence)) {
+#if CONFIG_HOME_LOCAL_LOGS
+                        audio_service_.DiagnoseConversationEnd(diagnostic_round, "stale_start");
+#endif
                         return;
                     }
 #if CONFIG_HOME_LOCAL_LOGS
@@ -1200,8 +1259,28 @@ void Application::InitializeProtocol() {
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this, token, pause_sequence]() {
+#if CONFIG_HOME_LOCAL_LOGS
+                uint32_t diagnostic_round = 0;
+                {
+                    // 与接收/取消共用栅栏，旧 JSON 不能在取消后创建新统计轮。
+                    std::lock_guard<std::mutex> lock(audio_receive_mutex_);
+                    if (callback_epoch == protocol_callback_epoch_.load() &&
+                        IsConversationEventCurrent(token, pause_sequence)) {
+                        diagnostic_round = audio_service_.DiagnoseConversationRound(
+                            token, accepted_channel_intent_.load());
+                    }
+                }
+#endif
+                Schedule([this, token, pause_sequence
+#if CONFIG_HOME_LOCAL_LOGS
+                          ,
+                          diagnostic_round
+#endif
+                ]() {
                     if (!IsConversationEventCurrent(token, pause_sequence)) {
+#if CONFIG_HOME_LOCAL_LOGS
+                        audio_service_.DiagnoseConversationEnd(diagnostic_round, "stale_stop");
+#endif
                         return;
                     }
 #if CONFIG_HOME_LOCAL_LOGS
@@ -1217,6 +1296,9 @@ void Application::InitializeProtocol() {
                             SetDeviceState(kDeviceStateListening);
                         }
                     }
+#if CONFIG_HOME_LOCAL_LOGS
+                    audio_service_.DiagnoseConversationEnd(diagnostic_round, "tts_stop");
+#endif
                 });
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
                 auto text = cJSON_GetObjectItem(root, "text");
@@ -1543,6 +1625,9 @@ bool Application::ApplyPendingListeningPause() {
     {
         std::lock_guard<std::mutex> lock(audio_receive_mutex_);
         conversation_events_enabled_.store(false);
+#if CONFIG_HOME_LOCAL_LOGS
+        audio_service_.DiagnoseConversationCancel("pause");
+#endif
         audio_service_.ResetDecoder();
     }
     audio_service_.SetInputPaused(true);
@@ -2317,6 +2402,7 @@ void Application::Schedule(std::function<void()>&& callback) {
 
 void Application::AbortSpeaking(AbortReason reason) {
 #if CONFIG_HOME_LOCAL_LOGS
+    audio_service_.DiagnoseConversationCancel("abort");
     HomeLocalLog::GetInstance().Record("playback_abort_requested", "application", ConversationIntentSequence(), std::to_string(static_cast<int>(reason)));
 #endif
     ESP_LOGI(TAG, "Abort speaking");

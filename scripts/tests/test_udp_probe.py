@@ -113,7 +113,7 @@ int main() {
         opened_start = text.index('bool MqttProtocol::IsAudioChannelOpened() const {')
         sends_start = text.index('bool MqttProtocol::SendText(')
         sends_end = text.index('void MqttProtocol::CloseAudioChannel(', sends_start)
-        callback_start = text.index('    udp->OnMessage([this, generation, probe, token]')
+        callback_start = text.index('    udp->OnMessage([this, generation, probe, token')
         callback_end = text.index('\n    if (auto connected = udp->Connect', callback_start)
         callback = text[callback_start:callback_end]
         close_end = text.index('bool MqttProtocol::OpenAudioChannel()', sends_end)

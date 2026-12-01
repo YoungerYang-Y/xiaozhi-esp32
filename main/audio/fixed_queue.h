@@ -54,6 +54,14 @@ public:
         --size_;
     }
 
+    // 只读遍历保留队列顺序，供清队列前统计原始归属。
+    template <typename Visitor>
+    void for_each(Visitor visit) const {
+        for (size_t i = 0; i < size_; ++i) {
+            visit(*storage_[(head_ + i) % Capacity]);
+        }
+    }
+
     void clear() {
         while (!empty()) {
             pop_front();

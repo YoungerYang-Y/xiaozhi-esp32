@@ -4,6 +4,7 @@
 #include <esp_log.h>
 #include <esp_ota_ops.h>
 #include <esp_timer.h>
+#include <iterator>
 
 #include "assets.h"
 #include "assets/lang_config.h"
@@ -16,6 +17,18 @@
 
 namespace {
 uint64_t HomeNow() { return esp_timer_get_time() / 1000; }
+// libopus 以 16kHz 单声道的 960 个零采样编码；解码为 60ms 静音，无麦克风数据。
+std::unique_ptr<AudioStreamPacket> HomeWakePrimingPacket() {
+    static constexpr uint8_t kSilenceOpus[] = {
+        0x58, 0x02, 0xf9, 0x30, 0x4d, 0xbb, 0x0d, 0xe5, 0xe3, 0x92,
+        0x09, 0x89, 0x38, 0xeb, 0xca, 0xe1, 0xb1, 0xd1, 0xdd, 0x85,
+    };
+    auto packet = std::make_unique<AudioStreamPacket>();
+    packet->sample_rate = 16000;
+    packet->frame_duration = 60;
+    packet->payload.assign(std::begin(kSilenceOpus), std::end(kSilenceOpus));
+    return packet;
+}
 struct HomeWork {
     std::function<void()> run;
 };
@@ -128,6 +141,9 @@ void Application::HomeCancelInteraction() {
         std::lock_guard<std::mutex> lock(audio_receive_mutex_);
         conversation_events_enabled_ = false;
         accepted_channel_token_ = 0;
+#if CONFIG_HOME_LOCAL_LOGS
+        audio_service_.DiagnoseConversationCancel("cancel");
+#endif
     }
     pending_listening_start_ = false;
     play_popup_on_listening_ = false;
@@ -459,14 +475,26 @@ void Application::HomeStartConversation(const std::string& wake_word) {
     InitializeProtocol();
     auto protocol = protocol_;
     auto intent = ConversationIntentSequence();
+    const bool prime_mqtt_wake = home_use_mqtt_ && !wake_word.empty();
 #if CONFIG_HOME_LOCAL_LOGS
     HomeLocalLog::GetInstance().Record("conversation_requested", wake_word.empty() ? "boot" : "wake", intent, wake_word);
 #endif
     home_async_busy_ = true;
     SetDeviceState(kDeviceStateIdle);
     SetDeviceState(kDeviceStateConnecting);
-    if (!RunHomeWork([this, protocol, intent, wake_word]() {
+    if (!RunHomeWork([this, protocol, intent, wake_word, prime_mqtt_wake]() {
             bool opened = protocol->Start() && protocol->OpenAudioChannel();
+            if (opened && prime_mqtt_wake && intent == ConversationIntentSequence()) {
+                // 先建立 UDP 上行，再允许 detect；只尝试一次，失败保留原会话入口。
+                // 已有协议健康回调仍负责真实网络错误，不在此另行宣告全局离线。
+                const bool sent = protocol->SendAudio(HomeWakePrimingPacket());
+#if CONFIG_HOME_LOCAL_LOGS
+                HomeLocalLog::GetInstance().Record("wake_audio_prime", "home", intent,
+                                                   sent ? "sent" : "failed");
+#else
+                (void)sent;
+#endif
+            }
             if (intent != ConversationIntentSequence())
                 protocol->CloseAudioChannel();
             Schedule([this, protocol, intent, opened, wake_word]() {

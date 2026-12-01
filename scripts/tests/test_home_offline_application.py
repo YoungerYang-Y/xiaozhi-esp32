@@ -106,6 +106,7 @@ constexpr uint32_t MAIN_EVENT_NETWORK_CONNECTED = 4, MAIN_EVENT_NETWORK_DISCONNE
 constexpr int kAbortReasonNone = 0;
 void xEventGroupSetBits(uint32_t* group, uint32_t bits) { *group |= bits; }
 std::vector<std::function<void()>> background;
+bool in_home_work = false;
 bool task_create_success = true;
 constexpr int pdPASS = 1;
 int xTaskCreate(void (*run)(void*), const char*, int, void* arg, int, void*) {
@@ -117,7 +118,9 @@ void vTaskDelete(void*) {}
 void RunBackground() {
     auto pending = std::move(background);
     background.clear();
-    for (auto& run : pending) run();
+    for (auto& run : pending) {
+        in_home_work = true; run(); in_home_work = false;
+    }
 }
 struct HomeWork { std::function<void()> run; };
 struct HostNetwork {
@@ -202,6 +205,11 @@ struct Board {
     }
     void EmitNetwork(NetworkEvent event) { assert(network_callback); network_callback(event, "test"); }
 };
+struct AudioStreamPacket {
+    int sample_rate=0, frame_duration=0;
+    uint32_t timestamp=0;
+    std::vector<uint8_t> payload;
+};
 struct Protocol {
     using ChannelToken = uint64_t;
     enum class HealthStage { Control, Handshake, Media };
@@ -216,14 +224,31 @@ struct Protocol {
     std::function<void(const HealthEvent&)> health_callback;
     bool opened = false, start_result = true, open_result = true;
     ChannelToken token = 23;
-    int starts = 0, opens = 0, closes = 0, wakes = 0;
+    int starts = 0, opens = 0, closes = 0, wakes = 0, audio_sends = 0;
+    bool audio_result = true;
+    std::function<void()> on_open, on_audio;
+    std::vector<std::string> events;
     std::vector<std::string> mcp_messages;
-    bool Start() { ++starts; return start_result; }
-    bool OpenAudioChannel() { ++opens; opened = open_result; return opened; }
+    bool Start() { ++starts; events.push_back("start"); return start_result; }
+    bool OpenAudioChannel() {
+        ++opens; events.push_back("open"); opened = open_result;
+        if (on_open) on_open();
+        return opened;
+    }
+    bool SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
+        assert(in_home_work && opened);
+        assert(packet->sample_rate==16000 && packet->frame_duration==60 && packet->timestamp==0);
+        assert(!packet->payload.empty());
+        ++audio_sends; events.push_back("audio");
+        if (on_audio) on_audio();
+        return audio_result;
+    }
     void CloseAudioChannel() { ++closes; opened = false; ++token; }
     bool IsAudioChannelOpened() const { return opened; }
     ChannelToken channel_token() const { return token; }
-    void SendWakeWordDetected(const std::string&) { ++wakes; }
+    void SendWakeWordDetected(const std::string&) {
+        assert(!in_home_work); ++wakes; events.push_back("detect");
+    }
     void SendMcpMessage(const std::string& payload) { mcp_messages.push_back(payload); }
     void OnHealthEvent(std::function<void(const HealthEvent&)> callback) {
         health_callback = std::move(callback);
@@ -746,6 +771,74 @@ void InteractionScenario(const std::string& scenario) {
         assert(app.HandleHomeTouch(100, 100));
         assert(!app.HandleHomeTouch(100, 100));
         assert(saved.at("offline") == 1 && sets == 1 && board.network_requests == 1);
+    } else if (scenario == "wake-mqtt-prime") {
+        MakeOnline(app); app.home_use_mqtt_=true;
+        app.HomeStartConversation("wake"); auto protocol=app.protocol_;
+        assert(protocol->audio_sends==0 && protocol->wakes==0 && app.listening_starts==0);
+        RunBackground();
+        assert(protocol->audio_sends==1 && protocol->wakes==0 && app.listening_starts==0);
+        assert(protocol->events==std::vector<std::string>({"start","open","audio"}));
+        app.Drain();
+        assert(protocol->events==std::vector<std::string>({"start","open","audio","detect"}));
+        assert(app.listening_starts==1 && app.state==kDeviceStateListening);
+    } else if (scenario == "prime-failure-keeps-entry" || scenario == "prime-health-failure") {
+        MakeOnline(app); app.home_use_mqtt_=true;
+        app.HomeStartConversation("wake"); auto protocol=app.protocol_;
+        protocol->audio_result=false;
+        if (scenario == "prime-health-failure") {
+            app.InstallHealthCallbacks();
+            protocol->on_open=[&] {
+                protocol->EmitHealth({Protocol::HealthStage::Handshake,
+                    Protocol::HealthOutcome::Started,1,protocol->channel_token()});
+            };
+            protocol->on_audio=[&] {
+                protocol->EmitHealth({Protocol::HealthStage::Media,
+                    Protocol::HealthOutcome::Failed,1,protocol->channel_token()});
+            };
+        }
+        RunBackground(); assert(protocol->audio_sends==1 && protocol->wakes==0);
+        app.Drain();
+        if (scenario == "prime-failure-keeps-entry") {
+            assert(app.home_online_ && app.home_policy_.mode()==HomeOfflinePolicy::Mode::Online);
+            assert(protocol->wakes==1 && app.listening_starts==1 && app.state==kDeviceStateListening);
+        } else {
+            assert(!app.home_online_ && app.state==kDeviceStateOffline);
+            assert(protocol->wakes==0 && app.listening_starts==0 && !app.conversation_events_enabled_);
+        }
+    } else if (scenario == "prime-skip-boot" || scenario == "prime-skip-ws") {
+        MakeOnline(app); app.home_use_mqtt_=scenario=="prime-skip-boot";
+        app.HomeStartConversation(scenario=="prime-skip-boot" ? "" : "wake");
+        auto protocol=app.protocol_; RunBackground(); app.Drain();
+        assert(protocol->audio_sends==0 && protocol->wakes==(scenario=="prime-skip-ws" ? 1 : 0));
+        assert(app.listening_starts==1 && app.state==kDeviceStateListening);
+    } else if (scenario == "prime-cancel-before-work" || scenario == "prime-cancel-on-open" ||
+               scenario == "prime-cancel-inflight" || scenario == "prime-cancel-completion") {
+        MakeOnline(app); app.home_use_mqtt_=true;
+        app.HomeStartConversation("wake"); auto protocol=app.protocol_;
+        if (scenario=="prime-cancel-before-work") app.HomeCancelInteraction();
+        if (scenario=="prime-cancel-on-open") protocol->on_open=[&] {app.HomeCancelInteraction();};
+        if (scenario=="prime-cancel-inflight") protocol->on_audio=[&] {app.HomeCancelInteraction();};
+        RunBackground();
+        if (scenario=="prime-cancel-completion") app.HomeCancelInteraction();
+        app.Drain();
+        assert(protocol->audio_sends== (scenario=="prime-cancel-inflight" ||
+                                       scenario=="prime-cancel-completion" ? 1 : 0));
+        assert(protocol->wakes==0 && app.listening_starts==0 && !app.conversation_events_enabled_);
+        assert(!app.home_async_busy_);
+        app.HomeStartConversation("fresh"); auto fresh=app.protocol_;
+        assert(fresh && fresh!=protocol);
+        RunBackground(); app.Drain();
+        assert(fresh->audio_sends==1 && fresh->wakes==1 && app.listening_starts==1);
+        assert(app.state==kDeviceStateListening && app.conversation_events_enabled_);
+    } else if (scenario == "prime-open-failure" || scenario == "prime-task-failure") {
+        MakeOnline(app); app.home_use_mqtt_=true;
+        if (scenario=="prime-task-failure") task_create_success=false;
+        app.HomeStartConversation("wake"); auto protocol=app.protocol_;
+        protocol->open_result=false; RunBackground(); app.Drain();
+        assert(protocol->audio_sends==0 && protocol->wakes==0 && app.listening_starts==0);
+        // 打开失败沿用原异步 close 清理；排空后才判断可接受下一次请求。
+        RunBackground(); app.Drain();
+        assert(!app.home_async_busy_);
     } else if (scenario == "conversation-async-cancel") {
         MakeOnline(app);
         app.HomeStartConversation();
@@ -934,7 +1027,8 @@ class HomeOfflineApplicationTests(unittest.TestCase):
         path = Path(cls.temp.name)
         source = path / "home_actions.cc"
         source.write_text(checked_control_source() + ACTION_PLATFORM + production(
-            "main/application_home.cc", "bool RunHomeWork(",
+            "main/application_home.cc", "std::unique_ptr<AudioStreamPacket> HomeWakePrimingPacket()",
+            "bool RunHomeWork(",
             "bool Application::HomeAllowsConversation() const",
             "void Application::HomeRestoreStandby()", "void Application::HomeShowMenu()",
             "void Application::HomeHandleCommand(", "void Application::HomeCancelInteraction()",
@@ -973,6 +1067,30 @@ class HomeOfflineApplicationTests(unittest.TestCase):
         executed = subprocess.run([str(self.binary), scenario], capture_output=True,
                                   text=True, timeout=10)
         self.assertEqual(executed.returncode, 0, executed.stdout + executed.stderr)
+
+    def test_mqtt_wake_sends_one_silent_audio_in_worker_before_detect(self):
+        self.run_scenario("interaction:wake-mqtt-prime")
+
+    def test_prime_failure_preserves_original_entry_and_existing_health_authority(self):
+        for scenario in ("prime-failure-keeps-entry", "prime-health-failure"):
+            with self.subTest(scenario=scenario):
+                self.run_scenario("interaction:" + scenario)
+
+    def test_prime_never_runs_for_button_or_websocket(self):
+        for scenario in ("prime-skip-boot", "prime-skip-ws"):
+            with self.subTest(scenario=scenario):
+                self.run_scenario("interaction:" + scenario)
+
+    def test_prime_cancellation_keeps_old_protocol_isolated_and_next_request_works(self):
+        for scenario in ("prime-cancel-before-work", "prime-cancel-on-open",
+                         "prime-cancel-inflight", "prime-cancel-completion"):
+            with self.subTest(scenario=scenario):
+                self.run_scenario("interaction:" + scenario)
+
+    def test_prime_requires_open_channel_and_background_worker(self):
+        for scenario in ("prime-open-failure", "prime-task-failure"):
+            with self.subTest(scenario=scenario):
+                self.run_scenario("interaction:" + scenario)
 
     def test_all_eight_actions_use_checked_controls_and_actual_values(self):
         for action in ("screen_on", "screen_off", "volume_up", "volume_down",
