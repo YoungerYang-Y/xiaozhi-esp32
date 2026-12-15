@@ -92,22 +92,28 @@ def export(port, timeout):
     connection.rts = False
     connection.port = port
     with connection:
+        if hasattr(connection, "set_buffer_size"):
+            connection.set_buffer_size(rx_size=4 * 1024 * 1024, tx_size=65536)
         connection.reset_input_buffer()
         connection.write(b"HOMELOG EXPORT\n")
         deadline = time.monotonic() + timeout
+        pending = bytearray()
         while time.monotonic() < deadline:
-            line = connection.read_until(b"\n", size=2048)
-            if not line:
-                continue
-            # Serial reads may time out midway through a line. Accumulate until
-            # newline so a slow host does not create artificial CRC failures.
-            while not line.endswith(b"\n") and time.monotonic() < deadline:
-                more = connection.read_until(b"\n", size=2048 - len(line))
-                line += more
-                if len(line) >= 2048:
+            chunk = connection.read(min(max(connection.in_waiting, 1), 65536))
+            if chunk:
+                pending.extend(chunk)
+            while True:
+                newline = pending.find(b"\n")
+                if newline < 0:
+                    if len(pending) >= 2048:
+                        raise ValueError("serial line exceeds framing bound")
+                    break
+                if newline + 1 > 2048:
                     raise ValueError("serial line exceeds framing bound")
-            if decoder.feed(line):
-                return bytes(decoder.data), decoder.stats
+                line = bytes(pending[:newline + 1])
+                del pending[:newline + 1]
+                if decoder.feed(line):
+                    return bytes(decoder.data), decoder.stats
     raise TimeoutError("HOMELOG export timed out; device logs were retained")
 
 
