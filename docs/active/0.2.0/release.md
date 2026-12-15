@@ -118,3 +118,29 @@
 已部署产物更新至 `build/home-020/`；本次备份、清单及脱敏启动日志位于已忽略的
 `build/device-backups/20261130-battery-bands/`。此前“尚未烧录”的段落为当时本地验证记录，
 本节为最新设备状态；未提交代码或创建标签。
+
+## TF 卡驱动与自动弹出 U 盘实施验证（2026-12-15）
+
+面向后续本地 TF 卡音频存储诉求，在 `config.home-logs.json` 与 `config.home.json` 中启用
+`CONFIG_WAVESHARE_1_85C_HOME_USB_MSC`：
+
+- **TF 卡驱动（1 线 SDMMC）**：`TCA9554 P2`（`SD_D3`）拉高 + `CLK=GPIO14 / CMD=GPIO17 / D0=GPIO16`
+  （20 MHz），内部 RAM 分配 `sdmmc_card_t`，本地挂载 `/sdcard`，开启中文长文件名（CP936 + UTF-8），
+  严格关闭自动格式化（`do_not_format=true`、`format_if_mount_failed=false`）。
+- **自动弹出 U 盘与串口共存（`espressif/esp_tinyusb` 2.4.0，PID `0x4001`）**：
+  - 连接电脑自动枚举为 `MSC + CDC` 复合设备，自动卸载 `/sdcard` 并弹出电脑盘符；电池供电直接拔线时
+    通过持续 USB 挂起 ≥1.5 秒自动将 `/sdcard` 交还设备本地；电脑手动弹出后保持本地归属直至重新插拔。
+  - `HOMELOG EXPORT` 迁移至 TinyUSB CDC；`ESP_LOG` 通过线程安全的全局 `esp_log_set_vprintf` 非阻塞镜像，
+    导出期间通过 `ConsolePauseGuard` 暂停日志镜像杜绝帧混叠；支持 `1200 bps` touch 与
+    `HOMELOG BOOTLOADER` 切回硬件 `USB-Serial/JTAG` 进入 ROM 下载模式。
+- **主机工具增强**：`scripts/export_home_logs.py` 增加 Windows 4 MiB 串口接收缓冲与按块行读取，
+  消除近满 1 MiB 快照在默认单字节读取下的丢帧问题。
+
+| 验证层级 | 实际结果 | 边界 |
+| --- | --- | --- |
+| 主机回归测试 | 27 项通过（TF/USB 策略与 CDC 日志 2 项、本地日志 11 项、布局 2 项、构建 CLI/配置 12 项） | 不等于全部板卡构建矩阵 |
+| 固件构建与核验 | ESP-IDF v6.1.1 干净目录构建 `esp32-s3-touch-lcd-1.85c-home-logs`（zh-CN）通过；镜像 `3,023,712` 字节（`0x3f0000` 槽余 27%），含中文文案、OTA 身份与全部 Kconfig 符号 | 非 CI 构建；未运行全板卡矩阵 |
+| 烧录与回滚保护 | 备份日志（`946,810` B）、控制区及非活动 `ota_1` 槽后写入 `ota_1` 与 `otadata` `seq=8 (ESP_OTA_IMG_NEW)`；保留原活动 `ota_0 (seq=7, VALID)`、NVS、资源与日志 | 备份与清单位于已忽略目录 `build/device-backups/20261215-tf-usb-msc/` |
+| 实机 U 盘与并发 CDC | Windows 自动枚举 `COM4`（`VID:PID=303A:4001`）与可读写 FAT32 盘符 `F:\`（`29,806 MB`）；完成 UTF-8 文件写入/读回/清理验证；并发通过 `COM4` 导出 `957,200` B 日志校验通过，历史前缀逐字节保留，错误与丢弃计数均为 `0`；启动日志显示 `tf_storage: present=1 mb=29818 owner=usb format_req=0` 并正常进入在线待机（`11->3`） | 尚未实机测试电池供电热拔线 1.5s 回切 `/sdcard`、`1200 bps` / `HOMELOG BOOTLOADER` 软进下载模式及第二阶段本地音频播放 |
+
+本轮已部署候选固件 SHA256：`bb9ee1c4c7306723fbabe83473e7ef710a6e6e6fa7fea694e050c1edd90e9be9`（ELF SHA256：`4241da45835c7148eb17ec90b7eebbaed45a3f11821ec9c71933316073335307`），已同步至 `build/home-020/xiaozhi.bin`；未提交代码或创建标签。

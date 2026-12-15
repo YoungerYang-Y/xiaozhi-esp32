@@ -120,6 +120,20 @@ Wi-Fi 回连、broker 回连及 hello 各自只更新对应阶段。协商 UDP �
 低电优先网络，未知采样保留低电事件但暂停播放资格。暂停、息屏及离线不阻止符合条件的
 本地低电提醒；结束回执不能解除暂停或恢复旧会话。暂停时网络通知保持状态标签可见。
 
+### TF 卡与 USB 自动弹出 U 盘（MSC + CDC 复合设备）
+
+`CONFIG_WAVESHARE_1_85C_HOME_USB_MSC` 在 `config.home.json` 和 `config.home-logs.json` 中默认开启：
+
+- **硬件驱动**：将 `TCA9554 P2`（`Extend_IO3` / `SD_D3`）拉高，通过 **1 线 SDMMC**（`CLK=GPIO14`、`CMD=GPIO17`、`D0=GPIO16`，20 MHz）驱动板载 TF 卡槽，开启简体中文长文件名支持（`CONFIG_FATFS_CODEPAGE_936=y`、`CONFIG_FATFS_API_ENCODING_UTF_8=y`），本地挂载点为 `/sdcard`。
+- **绝不自动格式化**：`format_if_mount_failed=false` 且 `do_not_format=true`。未插卡或卡异常时不阻塞语音助手启动，也不自动抹除用户卡内数据；ESP-IDF 本地 VFS 支持 FAT12/16/32（若插 exFAT 卡，电脑 U 盘块级读写仍可用，但本地 `/sdcard` 挂载会提示需 FAT32）。
+- **自动所有权切换**：
+  - 电池供电或插普通充电头（无 USB 主机枚举）时，TF 卡归设备本地 `/sdcard` 使用。
+  - 插入电脑 USB 后，设备枚举为 `VID:PID=303A:4001` 复合设备（**U 盘 MSC + 虚拟串口 CDC**），自动卸载本地 `/sdcard` 并弹出电脑盘符供直接读写音频文件。
+  - 在电脑端“安全弹出”或直接拔掉 USB 线（电池供电无 VBUS 引脚时通过持续 USB 挂起 ≥1.5 秒判定）后，自动将 `/sdcard` 交还设备本地。
+- **串口日志导出与免按键烧录**：
+  - `HOMELOG EXPORT` 与运行日志已迁移至复合设备的虚拟 CDC 串口（Windows 会分配独立 COM 口，如 `COM4`）；导出期间自动暂停 `ESP_LOG` 向 CDC 镜像以避免帧字节混叠。
+  - 后续刷机支持标准 **1200 bps touch**（波特率设为 1200 并拉低 DTR）或向 CDC 串口发送 `HOMELOG BOOTLOADER\n`，设备将卸载存储、把内部 USB PHY 切回硬件 `USB-Serial/JTAG` 并软重启进入 ROM 下载模式（恢复 `COM3` `303A:1001`）；仅在固件早期崩溃未启动 TinyUSB 时需按机身 `BOOT + RESET` 进入下载模式。
+
 ### 受控 OTA 响应
 
 本机验证可运行 `python scripts/ota_test_server.py --mode new --base-url http://127.0.0.1:8765`。
