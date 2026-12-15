@@ -24,6 +24,9 @@
 #include <atomic>
 
 #include "home_battery_status.h"
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+#include "home_tf_usb_storage.h"
+#endif
 #if CONFIG_HOME_LOCAL_LOGS
 #include "home_local_log.h"
 #endif
@@ -251,6 +254,9 @@ private:
     TaskHandle_t touch_task_ = nullptr;
     std::atomic_bool touch_action_pending_{false};
     HomeBatteryStatus home_battery_status_;
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    HomeTfUsbStorage home_tf_usb_storage_;
+#endif
 
     static void TouchInterrupt(esp_lcd_touch_handle_t touch) {
         auto* board = static_cast<CustomBoard*>(touch->config.user_data);
@@ -628,6 +634,9 @@ public:
     CustomBoard() : boot_button_(BOOT_BUTTON_GPIO, false, kBootLongPressMs, kBootShortPressMs) {
         InitializeI2c();
         InitializeTca9554();
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+        home_tf_usb_storage_.Start(io_expander);
+#endif
         InitializeSpi();
         Initializest77916Display();
         InitializeButtons();

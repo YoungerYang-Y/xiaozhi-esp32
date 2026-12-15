@@ -955,14 +955,27 @@ config WAVESHARE_1_85C_HOME
         Local home variant. Keep fetching service configuration and activation
         information, but skip automatic firmware installation at startup.
 
+config WAVESHARE_1_85C_HOME_USB_MSC
+    bool "TF card SDMMC and TinyUSB MSC + CDC composite device"
+    depends on WAVESHARE_1_85C_HOME && IDF_TARGET_ESP32S3
+    default n
+    help
+        Initialize the 1-line SDMMC TF card slot (CLK=GPIO14, CMD=GPIO17,
+        D0=GPIO16, TCA9554 P2/SD_D3 high) and expose a TinyUSB composite
+        MSC + CDC-ACM device on the internal USB PHY. Automatically switches
+        TF card ownership between local VFS (/sdcard) and USB host MSC,
+        routes HOMELOG EXPORT over TinyUSB CDC, and supports 1200-bps touch
+        and HOMELOG BOOTLOADER entry into ROM download mode.
+
 config HOME_LOCAL_LOGS
     bool "Persistent HOME conversation and operation log"
-    depends on WAVESHARE_1_85C_HOME && SPIRAM && ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED
+    depends on WAVESHARE_1_85C_HOME && SPIRAM && (ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED || WAVESHARE_1_85C_HOME_USB_MSC)
     default n
     help
         Requires the HOME logs partition layout and explicit device migration.
         Records selected text and operations, never raw microphone audio or
-        authentication packets. USB Serial/JTAG supports HOMELOG EXPORT.
+        authentication packets. Supports HOMELOG EXPORT over USB Serial/JTAG
+        or TinyUSB CDC.
 
 config WAVESHARE_1_85C_HOME_OFFLINE
     bool "Home offline commands and network menu"

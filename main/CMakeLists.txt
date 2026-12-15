@@ -53,6 +53,10 @@ if(CONFIG_HOME_LOCAL_LOGS)
     list(APPEND SOURCES "home_local_log.cc" "home_local_log_store.cc")
 endif()
 
+if(CONFIG_WAVESHARE_1_85C_HOME_USB_MSC)
+    list(APPEND SOURCES "home_usb_cdc.cc")
+endif()
+
 if(CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS)
     list(APPEND SOURCES "application_alerts.cc")
 endif()
@@ -1217,6 +1221,13 @@ if(CONFIG_BOARD_TYPE_ESP32_P4_FUNCTION_EV_BOARD)
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA
         esp_driver_sdmmc
         sdmmc
+    )
+endif()
+if(CONFIG_WAVESHARE_1_85C_HOME_USB_MSC)
+    list(APPEND MAIN_PRIV_REQUIRES_EXTRA
+        esp_driver_sdmmc
+        sdmmc
+        espressif__esp_tinyusb
     )
 endif()
 # The Otto camera board uses the USB Serial/JTAG host connection to detect

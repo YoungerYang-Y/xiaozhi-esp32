@@ -4,8 +4,12 @@
 
 #if CONFIG_HOME_LOCAL_LOGS
 
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+#include "home_usb_cdc.h"
+#else
 #include <driver/usb_serial_jtag.h>
 #include <driver/usb_serial_jtag_vfs.h>
+#endif
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_partition.h>
@@ -208,6 +212,9 @@ void StorageTask(void*) {
 }
 
 bool Send(const char* data, size_t size, int64_t deadline) {
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    return HomeUsbCdc::GetInstance().WriteAll(data, size, deadline);
+#else
     while (size && esp_timer_get_time() < deadline) {
         int sent = usb_serial_jtag_write_bytes(data, size, pdMS_TO_TICKS(20));
         if (sent > 0) {
@@ -218,6 +225,7 @@ bool Send(const char* data, size_t size, int64_t deadline) {
         }
     }
     return size == 0;
+#endif
 }
 
 bool Export() {
@@ -252,6 +260,9 @@ bool Export() {
     const size_t length = runtime.snapshot_size;
     const uint32_t crc = ok ? home_log::Crc32(runtime.snapshot, length) : 0;
     char line[384];
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    HomeUsbCdc::ConsolePauseGuard pause_console;
+#endif
     if (ok) {
         int size = snprintf(line, sizeof(line),
             "\n@HOMELOG BEGIN %08" PRIx32 " %u %08" PRIx32 " %" PRIu32 " %" PRIu32
@@ -289,6 +300,14 @@ bool Export() {
 }
 
 void UsbTask(void*) {
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    if (!HomeUsbCdc::GetInstance().Prepare()) {
+        ++runtime.exports_failed;
+        ESP_LOGE(kTag, "TinyUSB CDC transport unavailable");
+        vTaskDelete(nullptr);
+        return;
+    }
+#else
     if (!usb_serial_jtag_is_driver_installed()) {
         usb_serial_jtag_driver_config_t config = {.tx_buffer_size = 2048, .rx_buffer_size = 256};
         if (usb_serial_jtag_driver_install(&config) != ESP_OK) {
@@ -301,14 +320,21 @@ void UsbTask(void*) {
     // Secondary USB console otherwise bypasses the driver and writes directly
     // into the FIFO. Share its thread-safe TX ring with all normal ESP_LOG output.
     usb_serial_jtag_vfs_use_driver();
+#endif
     char command[32];
     size_t used = 0;
     bool overflow = false;
     for (;;) {
         char byte;
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+        if (HomeUsbCdc::GetInstance().ReadBytes(&byte, 1, pdMS_TO_TICKS(100)) != 1) {
+            continue;
+        }
+#else
         if (usb_serial_jtag_read_bytes(&byte, 1, pdMS_TO_TICKS(100)) != 1) {
             continue;
         }
+#endif
         if (byte == '\n' || byte == '\r') {
             command[used] = 0;
             if (!overflow && strcmp(command, "HOMELOG EXPORT") == 0 && !Export()) {
@@ -316,6 +342,13 @@ void UsbTask(void*) {
                 constexpr char error[] = "\n@HOMELOG ERROR snapshot_or_transport_failed\n";
                 Send(error, sizeof(error) - 1, esp_timer_get_time() + 100000);
             }
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+            else if (!overflow && strcmp(command, "HOMELOG BOOTLOADER") == 0) {
+                constexpr char ack[] = "\n@HOMELOG BOOTLOADER OK\n";
+                Send(ack, sizeof(ack) - 1, esp_timer_get_time() + 200000);
+                HomeUsbCdc::GetInstance().RequestDownloadBoot();
+            }
+#endif
             used = 0;
             overflow = false;
         } else if (used + 1 < sizeof(command) && !overflow) {
