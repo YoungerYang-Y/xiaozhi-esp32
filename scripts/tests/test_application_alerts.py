@@ -10,7 +10,7 @@ import unittest
 
 from test_audio_capture_pause import without_includes
 from test_startup_wake_word_hint import definition
-from test_checked_settings import NVS_PLATFORM, settings_source
+from test_checked_settings import NVS_PLATFORM, compiler_command, settings_source
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -931,3 +931,246 @@ struct Application {
                          "barrier-async-open", "barrier-gap-user-cancel"):
             with self.subTest(scenario=scenario):
                 self.scenario(scenario, (0, 1, 1))
+
+
+STORY_ALERT_PREEMPTION_HARNESS = r'''
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <string_view>
+#include <vector>
+
+#include "main/boards/common/battery_status.h"
+#include "main/device_state.h"
+
+static uint64_t g_now_ms = 50000;
+static uint64_t NowMs() { return g_now_ms; }
+
+namespace Lang {
+namespace Sounds {
+const char* OGG_LOW_BATTERY = "low_battery";
+}
+}
+
+enum ListeningMode { kListeningModeAutoStop = 0, kListeningModeRealtime = 1 };
+enum class HomeTfStopReason : uint8_t { Alert = 7 };
+
+struct AudioService {
+    bool playback_idle = false;
+    bool local_sound_busy = false;
+    bool voice_detected = false;
+    bool input_paused = false;
+    bool play_result = true;
+    int play_calls = 0;
+    std::string_view last_sound;
+    bool IsPlaybackIdle() const { return playback_idle; }
+    bool IsLocalSoundBusy() const { return local_sound_busy; }
+    bool IsVoiceDetected() const { return voice_detected; }
+    void SetInputPaused(bool v) { input_paused = v; }
+    bool TryPlayLocalSound(const std::string_view& sound, uint32_t) {
+        ++play_calls;
+        last_sound = sound;
+        return play_result;
+    }
+};
+
+struct HomeTfPlayer {
+    static HomeTfPlayer& GetInstance() {
+        static HomeTfPlayer instance;
+        return instance;
+    }
+    bool playing = false;
+    AudioService* audio = nullptr;
+    std::vector<HomeTfStopReason> stop_reasons;
+    bool IsPlaying() const { return playing; }
+    void Stop(HomeTfStopReason reason) {
+        stop_reasons.push_back(reason);
+        playing = false;
+        if (audio) {
+            audio->playback_idle = true;
+        }
+    }
+};
+
+struct OutputVolumeStatus {
+    int volume = 60;
+};
+
+struct AudioCodec {
+    int volume = 60;
+    OutputVolumeStatus GetOutputVolumeStatus() const { return {volume}; }
+};
+
+struct Board {
+    static Board& GetInstance() {
+        static Board b;
+        return b;
+    }
+    AudioCodec codec;
+    BatteryStatus battery;
+    AudioCodec* GetAudioCodec() { return &codec; }
+    BatteryStatus GetBatteryStatus() const { return battery; }
+};
+
+struct LowBatteryReminderStub {
+    uint64_t pending_episode = 0;
+    int observe_calls = 0;
+    void Observe(const BatteryStatus&) { ++observe_calls; }
+    uint64_t PendingEpisode() const { return pending_episode; }
+};
+
+struct NotifyPlayer {
+    bool busy = false;
+    bool IsBusy() const { return busy; }
+};
+
+struct Application {
+    enum class LocalPromptKind { None, LowBattery, Network };
+    struct LocalPromptContext {
+        uint32_t id = 0;
+        LocalPromptKind kind = LocalPromptKind::None;
+        uint64_t low_episode = 0;
+        bool resume_listening = false;
+        bool restore_standby = false;
+        bool cancelled = false;
+        uint32_t intent = 0;
+        uint32_t pause_sequence = 0;
+        uint64_t channel = 0;
+    };
+
+    DeviceState state_ = kDeviceStateIdle;
+    ListeningMode listening_mode_ = kListeningModeAutoStop;
+    AudioService audio_service_;
+    NotifyPlayer notify_player_;
+    LowBatteryReminderStub low_battery_reminder_;
+    LocalPromptContext local_prompt_;
+    std::atomic<bool> activation_guidance_pending_{false};
+    std::atomic<bool> home_assets_busy_{false};
+    std::atomic<bool> home_configuring_{false};
+    std::atomic<bool> home_menu_open_{false};
+    std::atomic<uint64_t> accepted_channel_token_{0};
+    bool low_battery_store_loaded_ = true;
+    bool low_battery_store_init_result_ = true;
+    bool low_battery_input_barrier_ = false;
+    bool low_battery_forced_standby_ = false;
+    uint64_t local_prompt_retry_after_ms_ = 0;
+    uint32_t next_id_ = 1;
+    int story_ui_refreshes_ = 0;
+
+    void HomeRefreshStoryDisplay(bool = false) { ++story_ui_refreshes_; }
+    DeviceState GetDeviceState() const { return state_; }
+    bool IsListeningPaused() const { return false; }
+    bool InitializeLowBatteryReminder() {
+        if (low_battery_store_init_result_) {
+            low_battery_store_loaded_ = true;
+        }
+        return low_battery_store_loaded_;
+    }
+    void PersistLowBatteryReminder() {}
+    uint32_t AllocatePlaybackId() { return next_id_++; }
+    uint32_t ConversationIntentSequence() const { return 1; }
+    uint32_t ListeningPauseSequence() const { return 1; }
+    void ReleaseLowBatteryInputBarrier() { low_battery_input_barrier_ = false; }
+    bool TryStartPendingLocalPrompt(bool before_listening);
+};
+'''
+
+STORY_ALERT_PREEMPTION_CHECKS = r'''
+int main() {
+    auto& player = HomeTfPlayer::GetInstance();
+    auto& board = Board::GetInstance();
+    Application app;
+    player.audio = &app.audio_service_;
+
+    // 1. Healthy battery (pending_episode == 0): never stops playing story
+    player.playing = true;
+    player.stop_reasons.clear();
+    app.audio_service_.playback_idle = false;
+    app.low_battery_reminder_.pending_episode = 0;
+    assert(!app.TryStartPendingLocalPrompt(false));
+    assert(player.playing && player.stop_reasons.empty());
+    assert(app.audio_service_.play_calls == 0);
+
+    // 2. Pending low battery but volume == 0 (muted): never stops playing story
+    board.codec.volume = 0;
+    app.low_battery_reminder_.pending_episode = 1;
+    assert(!app.TryStartPendingLocalPrompt(false));
+    assert(player.playing && player.stop_reasons.empty());
+    assert(app.audio_service_.play_calls == 0);
+
+    // 3. Pending low battery but NVS store failed to load: never stops playing story
+    board.codec.volume = 60;
+    app.low_battery_store_loaded_ = false;
+    app.low_battery_store_init_result_ = false;
+    assert(!app.TryStartPendingLocalPrompt(false));
+    assert(player.playing && player.stop_reasons.empty());
+
+    // 4. Pending low battery during retry backoff: never stops playing story
+    app.low_battery_store_loaded_ = true;
+    app.low_battery_store_init_result_ = true;
+    app.local_prompt_retry_after_ms_ = g_now_ms + 5000;
+    assert(!app.TryStartPendingLocalPrompt(false));
+    assert(player.playing && player.stop_reasons.empty());
+
+    // 5. Pending low battery during Activating: never stops playing story
+    app.local_prompt_retry_after_ms_ = 0;
+    app.state_ = kDeviceStateActivating;
+    assert(!app.TryStartPendingLocalPrompt(false));
+    assert(player.playing && player.stop_reasons.empty());
+
+    // 6. Pending low battery in Idle with volume > 0: stops story with Alert BEFORE IsPlaybackIdle() and plays low_battery
+    app.state_ = kDeviceStateIdle;
+    assert(app.TryStartPendingLocalPrompt(false));
+    assert(!player.playing);
+    assert(player.stop_reasons.size() == 1 && player.stop_reasons[0] == HomeTfStopReason::Alert);
+    assert(app.story_ui_refreshes_ == 1);
+    assert(app.audio_service_.play_calls == 1);
+    assert(app.audio_service_.last_sound == "low_battery");
+    assert(app.low_battery_input_barrier_);
+    assert(app.local_prompt_.kind == Application::LocalPromptKind::LowBattery);
+
+    return 0;
+}
+'''
+
+
+class HomeTfStoryAlertPreemptionTests(unittest.TestCase):
+    def test_low_battery_alert_preempts_playing_story_only_when_ready_and_audible(self):
+        compiler = compiler_command()
+        alerts_source = (ROOT / "main/application_alerts.cc").read_text(encoding="utf-8")
+        method = definition(alerts_source, "bool Application::TryStartPendingLocalPrompt(bool before_listening)")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            cpp = path / "story_alert_preempt.cc"
+            cpp.write_text(
+                STORY_ALERT_PREEMPTION_HARNESS + "\n" + method + "\n" + STORY_ALERT_PREEMPTION_CHECKS,
+                encoding="utf-8",
+            )
+            binary = path / "story_alert_preempt"
+            compiled = subprocess.run(
+                compiler
+                + [
+                    "-std=c++20",
+                    "-pthread",
+                    "-fsanitize=undefined",
+                    "-fno-sanitize-recover=undefined",
+                    "-DCONFIG_WAVESHARE_1_85C_HOME=1",
+                    "-DCONFIG_WAVESHARE_1_85C_HOME_OFFLINE=1",
+                    "-DCONFIG_WAVESHARE_1_85C_HOME_USB_MSC=1",
+                    "-DCONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS=1",
+                    "-DCONFIG_WAVESHARE_1_85C_HOME_LOW_BATTERY_ALERTS=1",
+                    "-DCONFIG_WAVESHARE_1_85C_HOME_NETWORK_ALERTS=0",
+                    "-I",
+                    str(ROOT),
+                    str(cpp),
+                    "-o",
+                    str(binary),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if compiled.returncode:
+                raise AssertionError(compiled.stdout + compiled.stderr)
+            executed = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(executed.returncode, 0, executed.stdout + executed.stderr)

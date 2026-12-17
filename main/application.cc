@@ -17,6 +17,9 @@
 #include <esp_system.h>
 #include <esp_crc.h>
 #endif
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+#include "home_tf_player.h"
+#endif
 
 #include <driver/gpio.h>
 #include <esp_log.h>
@@ -123,8 +126,18 @@ void Application::Initialize() {
         const auto intent = ConversationIntentSequence();
         Schedule([this, intent, wake_word]() {
             if (intent != ConversationIntentSequence() || IsListeningPaused() ||
-                home_assets_busy_ || home_menu_open_ || home_configuring_)
+                home_assets_busy_ || home_menu_open_ || home_configuring_
+#if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
+                || low_battery_input_barrier_
+#endif
+            )
                 return;
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+            if (HomeTfPlayer::GetInstance().IsPlaying() ||
+                HomeTfPlayer::GetInstance().HasPendingPlay()) {
+                HomeTfPlayer::GetInstance().Stop(HomeTfStopReason::Wake);
+            }
+#endif
             if (HomeAllowsConversation())
                 HomeStartConversation(wake_word);
             else
@@ -442,6 +455,13 @@ void Application::Run() {
                 pending_listening_start_ = false;
                 StartListeningAudio();
             }
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+            if ((GetDeviceState() == kDeviceStateIdle ||
+                 GetDeviceState() == kDeviceStateOffline) &&
+                audio_service_.IsPlaybackIdle()) {
+                HomeTryLaunchPendingStory();
+            }
+#endif
         }
 
         if (bits & MAIN_EVENT_TOGGLE_CHAT) {
@@ -587,13 +607,26 @@ void Application::HandleNetworkDisconnectedEvent() {
     const bool disconnected = home_disconnect_pending_.exchange(false);
     if (home_policy_.mode() != HomeOfflinePolicy::Mode::ManualOffline &&
         (disconnected || !Board::GetInstance().IsNetworkConnected())) {
-        if (home_online_.exchange(false))
+        if (home_online_.exchange(false)) {
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+            const bool keep_story = HomeTfPlayer::GetInstance().IsPlaying() ||
+                                    HomeTfPlayer::GetInstance().HasPendingPlay();
+            home_preserve_story_on_cancel_ = keep_story;
             HomeCancelInteraction();
+            home_preserve_story_on_cancel_ = false;
+#else
+            HomeCancelInteraction();
+#endif
+        }
         home_reason_ = "网络未连接";
         home_policy_.AllowNetwork(esp_timer_get_time() / 1000);
         if (home_policy_.MenuOpen()) {
             Board::GetInstance().GetDisplay()->ShowNetworkMenu({}, 0);
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+            HomeOpenMenu();  // Rebuild changed choices with story items synced.
+#else
             home_policy_.OpenMenu();  // Rebuild changed choices, invalidate old touch rows.
+#endif
         }
         if (!home_policy_.CommandActive() && !home_configuring_)
             SetDeviceState(kDeviceStateOffline);
@@ -1024,7 +1057,15 @@ void Application::InitializeProtocol() {
             home_online_ = false;
             home_reason_ = "语音服务不可用";
             home_policy_.RecoveryFailed(esp_timer_get_time() / 1000);
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+            const bool keep_story = HomeTfPlayer::GetInstance().IsPlaying() ||
+                                    HomeTfPlayer::GetInstance().HasPendingPlay();
+            home_preserve_story_on_cancel_ = keep_story;
             HomeCancelInteraction();
+            home_preserve_story_on_cancel_ = false;
+#else
+            HomeCancelInteraction();
+#endif
             SetDeviceState(kDeviceStateOffline);
             HomeRestoreStandby();
             return;
@@ -1504,6 +1545,9 @@ void Application::PrimaryButtonPressed() {
 #if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE
         && !home_menu_open_.load() && !home_configuring_.load()
 #endif
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+        && !HomeTfPlayer::GetInstance().IsPlaying()
+#endif
     ) {
         return;
     }
@@ -1602,7 +1646,14 @@ bool Application::ApplyPendingListeningPause() {
         return false;
     listening_paused_ = (requests & 1U) != 0;
     processed_pause_requests_ = requests;
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    const bool keep_story = HomeTfPlayer::GetInstance().IsPlaying();
+    home_preserve_story_on_cancel_ = keep_story;
     HomeCancelInteraction();
+    home_preserve_story_on_cancel_ = false;
+#else
+    HomeCancelInteraction();
+#endif
     SetDeviceState(home_policy_.mode() == HomeOfflinePolicy::Mode::Online ? kDeviceStateIdle
                                                                           : kDeviceStateOffline);
     HomeRestoreStandby();
@@ -1621,6 +1672,11 @@ bool Application::ApplyPendingListeningPause() {
 #if CONFIG_WAVESHARE_1_85C_HOME_NETWORK_ALERTS
     RetireConversationHealth();
 #endif
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    const bool keep_story = HomeTfPlayer::GetInstance().IsPlaying();
+#else
+    constexpr bool keep_story = false;
+#endif
     conversation_intent_.fetch_add(1);
     {
         std::lock_guard<std::mutex> lock(audio_receive_mutex_);
@@ -1628,7 +1684,9 @@ bool Application::ApplyPendingListeningPause() {
 #if CONFIG_HOME_LOCAL_LOGS
         audio_service_.DiagnoseConversationCancel("pause");
 #endif
-        audio_service_.ResetDecoder();
+        if (!keep_story) {
+            audio_service_.ResetDecoder();
+        }
     }
     audio_service_.SetInputPaused(true);
     xEventGroupClearBits(event_group_, MAIN_EVENT_WAKE_WORD_DETECTED | MAIN_EVENT_START_LISTENING |
@@ -1649,8 +1707,17 @@ bool Application::ApplyPendingListeningPause() {
     }
     processed_pause_requests_.store(requests);
     audio_service_.EnableWakeWordDetection(!paused);
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    if (keep_story && !HomeTfPlayer::GetInstance().IsMenuPaused()) {
+        HomeRefreshStoryDisplay(false);
+    } else {
+        Board::GetInstance().GetDisplay()->SetStatus(paused ? Lang::Strings::LISTENING_PAUSED
+                                                            : Lang::Strings::STANDBY);
+    }
+#else
     Board::GetInstance().GetDisplay()->SetStatus(paused ? Lang::Strings::LISTENING_PAUSED
                                                         : Lang::Strings::STANDBY);
+#endif
     ESP_LOGI(TAG, "Listening pause %s (request %lu)", paused ? "enabled" : "disabled",
              static_cast<unsigned long>(requests));
     return true;
@@ -1668,7 +1735,17 @@ void Application::HandlePrimaryButtonEvent() {
         return;
 #endif
 #if CONFIG_WAVESHARE_1_85C_HOME
-    if (IsListeningPaused() || primary_button_sequence_.load() != ListeningPauseSequence()) {
+    if (primary_button_sequence_.load() != ListeningPauseSequence()) {
+        return;
+    }
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    if (HomeTfPlayer::GetInstance().IsPlaying()) {
+        HomeTfPlayer::GetInstance().Stop(HomeTfStopReason::Boot);
+        HomeRefreshStoryDisplay(false);
+        return;
+    }
+#endif
+    if (IsListeningPaused()) {
         return;
     }
     const auto state = GetDeviceState();
@@ -1881,6 +1958,11 @@ void Application::HandleWakeWordDetectedEvent() {
 #if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE
     if (home_assets_busy_ || home_policy_.MenuOpen() || home_configuring_ || IsListeningPaused())
         return;
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    if (HomeTfPlayer::GetInstance().IsPlaying() || HomeTfPlayer::GetInstance().HasPendingPlay()) {
+        HomeTfPlayer::GetInstance().Stop(HomeTfStopReason::Wake);
+    }
+#endif
     if (home_policy_.mode() != HomeOfflinePolicy::Mode::Online) {
         HomeStartCommand();
         return;
@@ -1891,6 +1973,11 @@ void Application::HandleWakeWordDetectedEvent() {
     if (IsListeningPaused()) {
         return;
     }
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    if (HomeTfPlayer::GetInstance().IsPlaying() || HomeTfPlayer::GetInstance().HasPendingPlay()) {
+        HomeTfPlayer::GetInstance().Stop(HomeTfStopReason::Wake);
+    }
+#endif
     if (!protocol_) {
         return;
     }
@@ -2040,6 +2127,12 @@ void Application::HandleStateChangedEvent() {
     if (home_policy_.MenuOpen() || GetDeviceState() == kDeviceStateOffline ||
         GetDeviceState() == kDeviceStateLocalCommand) {
         HomeRestoreStandby();
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+        if (!home_policy_.MenuOpen() && GetDeviceState() == kDeviceStateOffline &&
+            audio_service_.IsPlaybackIdle()) {
+            HomeTryLaunchPendingStory();
+        }
+#endif
         return;
     }
 #endif
@@ -2066,11 +2159,13 @@ void Application::HandleStateChangedEvent() {
 
     switch (new_state) {
         case kDeviceStateUnknown:
-        case kDeviceStateIdle:
-            // Keep a just-raised network error visible. SetDeviceState(idle)
-            // queues STATE_CHANGED after Alert(), and the idle handler would
-            // otherwise wipe the status, emotion, and chat message.
-            if (last_error_message_.empty()) {
+        case kDeviceStateIdle: {
+            // Keep a just-raised network error or active local story visible.
+            bool keep_story_ui = false;
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+            keep_story_ui = HomeTfPlayer::GetInstance().IsPlaying();
+#endif
+            if (last_error_message_.empty() && !keep_story_ui) {
                 display->SetStatus(Lang::Strings::STANDBY);
                 display->ClearChatMessages();  // Clear messages first
                 display->SetEmotion(
@@ -2079,6 +2174,7 @@ void Application::HandleStateChangedEvent() {
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
             break;
+        }
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
             display->SetEmotion("neutral");
@@ -2100,6 +2196,17 @@ void Application::HandleStateChangedEvent() {
                     StartListeningAudio();
                 }
             } else {
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+                if (HomeTfPlayer::GetInstance().HasPendingPlay()) {
+                    if (!audio_service_.IsPlaybackIdle()) {
+                        pending_listening_start_ = true;
+                        break;
+                    }
+                    if (HomeTryLaunchPendingStory()) {
+                        break;
+                    }
+                }
+#endif
                 ConfigureWakeWordForListening();
                 BeginWaitingResponseTurn();
             }
@@ -2134,6 +2241,16 @@ void Application::HandleStateChangedEvent() {
     if (IsListeningPaused() && new_state == kDeviceStateIdle) {
         display->SetStatus(Lang::Strings::LISTENING_PAUSED);
     }
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    if ((new_state == kDeviceStateIdle || new_state == kDeviceStateOffline) &&
+        audio_service_.IsPlaybackIdle()) {
+        HomeTryLaunchPendingStory();
+    }
+    if ((new_state == kDeviceStateIdle || new_state == kDeviceStateOffline) &&
+        HomeTfPlayer::GetInstance().IsPlaying() && !HomeTfPlayer::GetInstance().IsMenuPaused()) {
+        HomeRefreshStoryDisplay(false);
+    }
+#endif
 #if CONFIG_WAVESHARE_1_85C_HOME_NETWORK_ALERTS
     RefreshConnectionStatus();
 #endif
@@ -2222,6 +2339,11 @@ void Application::StartListeningAudio() {
         return;
     }
     local_prompt_gap_allowed_ = false;
+#endif
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    if (HomeTryLaunchPendingStory()) {
+        return;
+    }
 #endif
 
     // Send the start listening command
@@ -2466,6 +2588,11 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
 #if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
     CancelLocalPrompt(false);
 #endif
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    if (HomeTfPlayer::GetInstance().IsPlaying() || HomeTfPlayer::GetInstance().HasPendingPlay()) {
+        HomeTfPlayer::GetInstance().Stop(HomeTfStopReason::Upgrade);
+    }
+#endif
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
 
@@ -2527,6 +2654,13 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
 void Application::WakeWordInvoke(const std::string& wake_word) {
 #if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE
     Schedule([this, wake_word]() {
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+        if (!IsListeningPaused() &&
+            (HomeTfPlayer::GetInstance().IsPlaying() ||
+             HomeTfPlayer::GetInstance().HasPendingPlay())) {
+            HomeTfPlayer::GetInstance().Stop(HomeTfStopReason::Wake);
+        }
+#endif
         if (!HomeAllowsConversation())
             HomeStartCommand();
         else
@@ -2537,6 +2671,11 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
     if (IsListeningPaused() || !protocol_) {
         return;
     }
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    if (HomeTfPlayer::GetInstance().IsPlaying() || HomeTfPlayer::GetInstance().HasPendingPlay()) {
+        HomeTfPlayer::GetInstance().Stop(HomeTfStopReason::Wake);
+    }
+#endif
 
     const auto pause_sequence = ListeningPauseSequence();
     auto state = GetDeviceState();
@@ -2574,6 +2713,11 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
 }
 
 bool Application::CanEnterSleepMode() {
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    if (HomeTfPlayer::GetInstance().IsPlaying() || HomeTfPlayer::GetInstance().HasPendingPlay()) {
+        return false;
+    }
+#endif
 #if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE
     if (home_assets_busy_ || home_menu_open_ || home_async_busy_)
         return false;
@@ -2593,6 +2737,86 @@ bool Application::CanEnterSleepMode() {
     // Now it is safe to enter sleep mode
     return true;
 }
+
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+void Application::HomeRefreshStoryDisplay(bool notify_unplayable) {
+    auto* display = Board::GetInstance().GetDisplay();
+    if (notify_unplayable && display != nullptr) {
+        display->ShowNotification("故事文件无法播放");
+    }
+    const auto info = HomeTfPlayer::GetInstance().GetDisplayInfo();
+    if (info.active && !info.paused_for_menu) {
+#if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE
+        if (home_policy_.MenuOpen() || home_configuring_ || home_assets_busy_ ||
+            home_policy_.CommandActive()) {
+            return;
+        }
+#endif
+#if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
+        if (low_battery_input_barrier_) {
+            return;
+        }
+#endif
+        if (display != nullptr) {
+            char status[48];
+            std::snprintf(status, sizeof(status), "正在讲故事 %d/%d", info.episode_in_session,
+                          info.max_episodes);
+            display->SetStatus(status);
+            if (!info.title.empty()) {
+                display->SetChatMessage("assistant", info.title.c_str());
+            }
+        }
+        return;
+    }
+#if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE
+    const auto state = GetDeviceState();
+    if (!home_policy_.MenuOpen() &&
+        (state == kDeviceStateIdle || state == kDeviceStateOffline)) {
+        HomeRestoreStandby();
+    }
+#else
+    if (display != nullptr && GetDeviceState() == kDeviceStateIdle) {
+        display->SetStatus(IsListeningPaused() ? Lang::Strings::LISTENING_PAUSED
+                                               : Lang::Strings::STANDBY);
+    }
+#endif
+}
+
+bool Application::HomeTryLaunchPendingStory() {
+    auto& player = HomeTfPlayer::GetInstance();
+    if (!player.HasPendingPlay()) {
+        return false;
+    }
+#if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
+    if (low_battery_input_barrier_) {
+        player.ClearPendingPlay();
+        return false;
+    }
+#endif
+#if CONFIG_WAVESHARE_1_85C_HOME_OFFLINE
+    if (home_assets_busy_ || home_configuring_ || home_policy_.MenuOpen()) {
+        return false;
+    }
+    home_preserve_story_on_cancel_ = true;
+    HomeCancelInteraction();
+    home_preserve_story_on_cancel_ = false;
+#if CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS
+    RetireConversationHealth();
+#endif
+    SetDeviceState(home_policy_.mode() == HomeOfflinePolicy::Mode::Online ? kDeviceStateIdle
+                                                                          : kDeviceStateOffline);
+    HomeRestoreStandby();
+#else
+    audio_service_.EnableVoiceProcessing(false);
+    audio_service_.EnableWakeWordDetection(!IsListeningPaused());
+    if (protocol_) {
+        protocol_->CloseAudioChannel();
+    }
+    SetDeviceState(kDeviceStateIdle);
+#endif
+    return player.CommitPendingPlay();
+}
+#endif
 
 void Application::RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback) {
     mcp_broadcast_callback_ = std::move(callback);

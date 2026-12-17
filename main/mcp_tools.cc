@@ -15,6 +15,9 @@
 #include "mcp_server.h"
 #include "settings.h"
 #include "web_search_format.h"
+#if defined(CONFIG_WAVESHARE_1_85C_HOME_USB_MSC) && CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+#include "home_tf_player.h"
+#endif
 
 #define TAG "MCP"
 
@@ -333,6 +336,10 @@ void McpServer::AddCommonTools() {
     if (McpTools::HasTavilyApiKey()) {
         SetTavilyToolEnabled(*this, true);
     }
+
+#if defined(CONFIG_WAVESHARE_1_85C_HOME_USB_MSC) && CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    HomeTfPlayer::GetInstance().RegisterMcpTools(*this);
+#endif
 
     // Restore the original tools list to the end of the tools list
     std::lock_guard lock(tools_mutex_);

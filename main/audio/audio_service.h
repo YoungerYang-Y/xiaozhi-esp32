@@ -131,6 +131,7 @@ struct AudioTask {
     uint32_t media_position_ms = 0;
     uint32_t capture_generation = 0;
     uint32_t local_sound_generation = 0;
+    uint32_t external_playback_generation = 0;
     uint32_t playback_generation = 0;
 #if CONFIG_HOME_LOCAL_LOGS
     uint64_t source_channel_token = 0;
@@ -236,6 +237,11 @@ public:
     // successful start before finished(false); busy lasts until those results arrive.
     void CancelLocalSound(uint32_t id = 0);
     bool IsLocalSoundBusy() const { return local_sound_active_generation_.load() != 0; }
+    uint32_t BeginExternalPlayback();
+    bool PushExternalPlaybackPcm(uint32_t external_generation, std::vector<int16_t>&& pcm,
+                                 uint32_t timeout_ms = 200);
+    void CancelExternalPlayback(uint32_t external_generation = 0);
+    bool IsExternalPlaybackActive() const;
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
     void SetModelsList(srmodel_list_t* models_list);
@@ -300,6 +306,8 @@ private:
     std::atomic<uint32_t> local_sound_active_generation_{0};
     std::atomic<uint32_t> local_sound_live_generation_{0};
     std::atomic<uint32_t> local_sound_id_{0};
+    uint32_t external_playback_next_generation_ = 0;
+    std::atomic<uint32_t> external_playback_active_generation_{0};
     uint32_t local_sound_decoder_generation_ = 0;
     std::chrono::steady_clock::time_point local_sound_deadline_;
     size_t local_sound_pending_packets_ = 0;
@@ -349,6 +357,7 @@ private:
     void FinishLocalSoundPacketLocked(uint32_t generation, bool written);
     void NotifyLocalSoundStartedLocked(uint32_t generation, std::unique_lock<std::mutex>& lock);
     void RemoveLocalSoundPacketsLocked(uint32_t generation);
+    void RemoveExternalPlaybackTasksLocked(uint32_t generation);
 };
 
 #endif

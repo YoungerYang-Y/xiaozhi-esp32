@@ -1732,10 +1732,10 @@ void LcdDisplay::ShowNetworkMenu(const std::vector<std::string>& items, int sele
     }
     lv_obj_clean(network_menu_);
     network_menu_rows_.clear();
-    // Four 44px rows in a centered 240px chord fit a 360px circular panel.
-    const int count = std::min<int>(items.size(), 4);
-    const int row_height = std::min(44, height_ / 6);
-    const int row_gap = 6;
+    // Up to four 44px rows or six 36px rows in a centered 240px chord fit a 360px circular panel.
+    const int count = std::min<int>(items.size(), 6);
+    const int row_height = count <= 4 ? std::min(44, height_ / 6) : std::min(36, height_ / 10);
+    const int row_gap = count <= 4 ? 6 : 5;
     const int menu_width = width_ * 2 / 3;
     const int top = (height_ - count * (row_height + row_gap) + row_gap) / 2;
     const lv_font_t* font = &BUILTIN_TEXT_FONT;
@@ -1745,7 +1745,7 @@ void LcdDisplay::ShowNetworkMenu(const std::vector<std::string>& items, int sele
         font = theme->text_font()->font();
     }
     bool has_menu_glyphs = true;
-    for (const char32_t* ch = U"离线使用保持进入配网立即重试恢复联网返回"; *ch != 0; ++ch) {
+    for (const char32_t* ch = U"离线使用保持进入配网立即重试恢复联网返回听故事下一集停止"; *ch != 0; ++ch) {
         lv_font_glyph_dsc_t glyph;
         if (!lv_font_get_glyph_dsc(font, &glyph, *ch, 0)) {
             has_menu_glyphs = false;
@@ -1781,6 +1781,12 @@ void LcdDisplay::ShowNetworkMenu(const std::vector<std::string>& items, int sele
                 text = "Reconnect";
             } else if (items[i] == "返回") {
                 text = "Back";
+            } else if (items[i] == "听故事") {
+                text = "Play story";
+            } else if (items[i] == "下一集") {
+                text = "Next story";
+            } else if (items[i] == "停止故事") {
+                text = "Stop story";
             }
         }
         lv_label_set_text(label, text);

@@ -133,6 +133,50 @@ int main() {
 }
 ''')
 
+    def test_display_menu_supports_six_rows_within_circle_and_story_fallbacks(self):
+        display = (ROOT / "main/display/lcd_display.cc").read_text()
+        self.compile_and_run(display_production_source() + "\n".join(
+            definition(display, signature) for signature in (
+                "void LcdDisplay::ShowNetworkMenu(", "int LcdDisplay::NetworkMenuHitTest(",
+            )
+        ) + r'''
+int main() {
+    LcdDisplay d;
+    // 5-row menu (1 story item + 4 AutomaticOffline items) with missing Chinese glyphs -> ASCII.
+    d.ShowNetworkMenu({"听故事", "立即重试", "保持离线", "进入配网", "返回"}, 4);
+    assert(d.network_menu_rows_.size() == 5);
+    assert(d.network_menu_rows_[0]->children[0]->text == "Play story");
+    assert(d.network_menu_rows_[4]->children[0]->text == "Back");
+
+    // 6-row menu (2 story items + 4 AutomaticOffline items) inside 360px circular display.
+    d.ShowNetworkMenu({"下一集", "停止故事", "立即重试", "保持离线", "进入配网", "返回"}, 5);
+    assert(d.network_menu_rows_.size() == 6);
+    assert(d.network_menu_rows_[0]->children[0]->text == "Next story");
+    assert(d.network_menu_rows_[1]->children[0]->text == "Stop story");
+    assert(d.network_menu_rows_[5]->children[0]->text == "Back");
+    for (int i = 0; i < 6; ++i) {
+        auto* row = d.network_menu_rows_[i];
+        assert(d.NetworkMenuHitTest(row->x + 1, row->y + 1) == i);
+        assert(d.NetworkMenuHitTest(row->x + row->width - 1, row->y + row->height - 1) == i);
+        for (int x : {row->x, row->x + row->width}) {
+            for (int y : {row->y, row->y + row->height}) {
+                assert((x - 180) * (x - 180) + (y - 180) * (y - 180) <= 180 * 180);
+            }
+        }
+    }
+
+    // External Chinese font with line_height <= 32 stays selected in 6-row mode.
+    auto* theme = static_cast<LvglTheme*>(d.current_theme_);
+    lv_font_t cn_font = {20, true};
+    theme->set_text_font(std::make_shared<LvglBuiltInFont>(&cn_font));
+    d.ShowNetworkMenu({"下一集", "停止故事", "立即重试", "保持离线", "进入配网", "返回"}, 0);
+    assert(d.network_menu_rows_.size() == 6);
+    assert(d.network_menu_rows_[0]->children[0]->text == "下一集");
+    assert(d.network_menu_rows_[1]->children[0]->text == "停止故事");
+    assert(d.network_menu_rows_[0]->children[0]->font == theme->text_font()->font());
+}
+''')
+
     def test_asset_barrier_releases_mapped_resources_and_is_repeatable(self):
         display = (ROOT / "main/display/lcd_display.cc").read_text()
         self.compile_and_run(display_production_source() + definition(

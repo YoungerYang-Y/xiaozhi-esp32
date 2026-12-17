@@ -1182,5 +1182,729 @@ class HomeOfflineApplicationTests(unittest.TestCase):
                 self.run_scenario("network:" + scenario)
 
 
+STORY_INTEGRATION_HARNESS = r'''
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "main/device_state.h"
+#include "main/home_offline_policy.h"
+
+#define ESP_LOGI(tag, fmt, ...) ((void)0)
+#define ESP_LOGW(tag, fmt, ...) ((void)0)
+#define ESP_LOGE(tag, fmt, ...) ((void)0)
+#define ESP_LOGD(tag, fmt, ...) ((void)0)
+static const char* TAG = "TestStoryApp";
+static constexpr int ESP_OK = 0;
+
+struct Settings {
+    static inline std::string assets_download_url;
+    std::string ns;
+    Settings(const std::string& ns_in, bool = false) : ns(ns_in) {}
+    std::string GetString(const std::string& key) const {
+        if (ns == "assets" && key == "download_url") return assets_download_url;
+        return {};
+    }
+    void EraseKey(const std::string& key) {
+        if (ns == "assets" && key == "download_url") assets_download_url.clear();
+    }
+    int TrySetIntAndCommit(const std::string&, int) { return ESP_OK; }
+};
+
+struct Assets {
+    static Assets& GetInstance() {
+        static Assets a;
+        return a;
+    }
+    bool Download(const std::string&, std::function<void(int, size_t)>) { return true; }
+    bool Apply() { return true; }
+};
+
+static int g_run_home_work_calls = 0;
+static bool RunHomeWork(std::function<void()>) {
+    ++g_run_home_work_calls;
+    return true;
+}
+
+inline void esp_timer_stop(void*) {}
+
+namespace Lang {
+namespace Strings {
+const char* LISTENING_PAUSED = "监听已暂停";
+const char* STANDBY = "待机";
+const char* CONNECTING = "连接中";
+const char* LISTENING = "聆听中";
+const char* SPEAKING = "说话中";
+const char* WAITING_RESPONSE = "思考中";
+}
+namespace Sounds {
+const char* OGG_POPUP = "popup";
+const char* OGG_SUCCESS = "success";
+const char* OGG_EXCLAMATION = "error";
+}
+}
+
+uint64_t g_now_ms = 1000;
+uint64_t HomeNow() { return g_now_ms; }
+int64_t esp_timer_get_time() { return static_cast<int64_t>(g_now_ms * 1000); }
+static constexpr uint32_t MAIN_EVENT_PRIMARY_BUTTON = 1u << 0;
+static constexpr uint32_t MAIN_EVENT_LISTENING_PAUSE = 1u << 1;
+static inline void xEventGroupSetBits(uint32_t* group, uint32_t bits) {
+    if (group) *group |= bits;
+}
+
+enum ListeningMode { kListeningModeAutoStop = 0, kListeningModeRealtime = 1 };
+enum AbortReason { kAbortReasonNone = 0, kAbortReasonWakeWordDetected = 1 };
+enum class HomeTfStorageState : uint8_t { Absent = 0, Local = 1, UsbBusy = 2 };
+enum class HomeTfStopReason : uint8_t {
+    EofCap = 0,
+    TrackTimeout = 1,
+    Boot = 2,
+    Wake = 3,
+    Mcp = 4,
+    Menu = 5,
+    Usb = 6,
+    Alert = 7,
+    Upgrade = 8,
+    Error = 9,
+};
+
+struct HomeTfPlaybackDisplayInfo {
+    bool active = false;
+    bool paused_for_menu = false;
+    int episode_in_session = 0;
+    int max_episodes = 3;
+    std::string title;
+};
+
+struct HomeTfPlayer {
+    static HomeTfPlayer& GetInstance() {
+        static HomeTfPlayer instance;
+        return instance;
+    }
+    void Reset() {
+        playing = false;
+        menu_paused = false;
+        pending_play = false;
+        pending_timed_out = false;
+        storage = HomeTfStorageState::Local;
+        track_count = 5;
+        title = "小猪佩奇01";
+        episode_number = 1;
+        stop_reasons.clear();
+        commit_calls = 0;
+        clear_pending_calls = 0;
+        pause_for_menu_calls = 0;
+        resume_from_menu_calls = 0;
+        start_menu_resume_calls = 0;
+        next_from_menu_calls = 0;
+    }
+    bool IsPlaying() const { return playing; }
+    bool IsMenuPaused() const { return menu_paused; }
+    bool HasPendingPlay() const { return pending_play; }
+    bool PendingPlayTimedOut(uint64_t) const { return pending_play && pending_timed_out; }
+    HomeTfStorageState storage_state() const { return storage; }
+    size_t TrackCount() const { return track_count; }
+    HomeTfPlaybackDisplayInfo GetDisplayInfo() const {
+        return {playing, menu_paused, playing ? episode_number : 0, 3, title};
+    }
+    void Stop(HomeTfStopReason reason) {
+        stop_reasons.push_back(reason);
+        playing = false;
+        menu_paused = false;
+        pending_play = false;
+    }
+    void ClearPendingPlay() {
+        ++clear_pending_calls;
+        pending_play = false;
+    }
+    bool CommitPendingPlay() {
+        ++commit_calls;
+        if (!pending_play) return false;
+        pending_play = false;
+        playing = true;
+        return true;
+    }
+    bool PauseForMenu() {
+        ++pause_for_menu_calls;
+        if (playing) menu_paused = true;
+        return menu_paused;
+    }
+    bool ResumeFromMenu() {
+        ++resume_from_menu_calls;
+        menu_paused = false;
+        return playing;
+    }
+    bool StartMenuResume() {
+        ++start_menu_resume_calls;
+        playing = true;
+        menu_paused = false;
+        return true;
+    }
+    bool NextFromMenu() {
+        ++next_from_menu_calls;
+        menu_paused = false;
+        playing = true;
+        episode_number = 1;
+        title = "小猪佩奇02";
+        return true;
+    }
+
+    bool playing = false;
+    bool menu_paused = false;
+    bool pending_play = false;
+    bool pending_timed_out = false;
+    HomeTfStorageState storage = HomeTfStorageState::Local;
+    size_t track_count = 5;
+    std::string title = "小猪佩奇01";
+    int episode_number = 1;
+    std::vector<HomeTfStopReason> stop_reasons;
+    int commit_calls = 0;
+    int clear_pending_calls = 0;
+    int pause_for_menu_calls = 0;
+    int resume_from_menu_calls = 0;
+    int start_menu_resume_calls = 0;
+    int next_from_menu_calls = 0;
+};
+
+struct Display {
+    std::string status;
+    std::string emotion;
+    std::string chat_msg;
+    std::string notification;
+    std::vector<std::string> menu_items;
+    int menu_selected = -1;
+    void SetStatus(const char* s) { status = s ? s : ""; }
+    void SetEmotion(const char* e) { emotion = e ? e : ""; }
+    void SetChatMessage(const char*, const char* m) { chat_msg = m ? m : ""; }
+    void ShowNotification(const char* m, int = 0) { notification = m ? m : ""; }
+    void ClearChatMessages() { chat_msg.clear(); }
+    void UpdateStatusBar(bool = false) {}
+    bool PrepareForAssetUpdate() { return true; }
+    void ShowNetworkMenu(const std::vector<std::string>& items, int selected) {
+        menu_items = items;
+        menu_selected = selected;
+    }
+};
+
+struct Backlight {
+    bool display_off = false;
+    void SetDisplayOff(bool off) { display_off = off; }
+};
+
+struct Board {
+    static Board& GetInstance() {
+        static Board b;
+        return b;
+    }
+    Display display;
+    Backlight backlight;
+    bool connected = true;
+    bool network_stopped = false;
+    int config_requests = 0;
+    bool config_result = true;
+    Display* GetDisplay() { return &display; }
+    Backlight* GetBacklight() { return &backlight; }
+    bool IsNetworkConnected() const { return connected; }
+    bool RequestWifiConfiguration() { ++config_requests; return config_result; }
+    bool SetNetworkEnabled(bool enabled) { network_stopped = !enabled; return true; }
+    void SetPowerSaveLevel(int) {}
+};
+
+struct Protocol {
+    int start_listening = 0;
+    int stop_listening = 0;
+    int closes = 0;
+    bool opened = true;
+    void SendStartListening(ListeningMode) { ++start_listening; }
+    void SendStopListening() { ++stop_listening; }
+    void CloseAudioChannel() { ++closes; opened = false; }
+    bool IsAudioChannelOpened() const { return opened; }
+};
+
+struct AudioService {
+    bool wake = false;
+    bool voice = false;
+    bool input_paused = false;
+    bool playback_idle = true;
+    bool local_cmd_active = false;
+    bool sleep_ok = true;
+    std::string last_wake_word = "你好小妹妹";
+    int play_sound_calls = 0;
+    int reset_capture_calls = 0;
+    int reset_decoder_calls = 0;
+    int story_decoder_resets = 0;
+    void EnableWakeWordDetection(bool v) { wake = v; }
+    void EnableVoiceProcessing(bool v) { voice = v; }
+    void SetInputPaused(bool v) { input_paused = v; }
+    bool IsPlaybackIdle() const { return playback_idle; }
+    bool IsIdle() const { return sleep_ok; }
+    bool IsLocalCommandActive() const { return local_cmd_active; }
+    void StopLocalCommands() { local_cmd_active = false; }
+    bool PrepareForAssetUpdate() { return true; }
+    void ResumeAfterAssetUpdate() {}
+    void ResetCapture() { ++reset_capture_calls; }
+    void ResetDecoder() {
+        ++reset_decoder_calls;
+        if (HomeTfPlayer::GetInstance().IsPlaying()) {
+            ++story_decoder_resets;
+        }
+    }
+    void PlaySound(const std::string_view&) { ++play_sound_calls; }
+    std::string GetLastWakeWord() const { return last_wake_word; }
+    bool PopPacketFromSendQueue() { return false; }
+    bool IsAfeWakeWord() const { return false; }
+};
+
+struct HomeNetworkService {
+    struct Result {
+        bool ready = false;
+        bool use_mqtt = false;
+        bool has_server_time = false;
+        uint32_t generation = 0;
+        std::string reason;
+        std::string activation_message;
+    };
+    int invalidates = 0;
+    bool running = false;
+    void Invalidate(uint64_t = 0) { ++invalidates; }
+    bool Busy() const { return running; }
+    bool TakeResult(Result&) { return false; }
+    bool StartRecovery(uint64_t) { running = true; return true; }
+};
+
+struct NotifyPlayer {
+    bool busy = false;
+    bool IsBusy() const { return busy; }
+};
+
+struct Application {
+    DeviceState state_ = kDeviceStateIdle;
+    ListeningMode listening_mode_ = kListeningModeAutoStop;
+    std::atomic<bool> listening_paused_{false};
+    std::atomic<uint32_t> pause_requests_{0};
+    std::atomic<uint32_t> processed_pause_requests_{0};
+    std::atomic<uint32_t> primary_button_sequence_{0};
+    uint32_t event_bits_ = 0;
+    uint32_t* event_group_ = &event_bits_;
+    bool pending_listening_start_ = false;
+    bool play_popup_on_listening_ = false;
+    bool has_server_time_ = false;
+    bool home_use_mqtt_ = false;
+    uint64_t home_front_deadline_ = 15100;
+    void* home_command_timer_ = nullptr;
+    AudioService audio_service_;
+    NotifyPlayer notify_player_;
+    std::shared_ptr<Protocol> protocol_;
+    HomeOfflinePolicy home_policy_;
+    HomeNetworkService home_network_;
+    std::atomic<bool> home_online_{true};
+    std::atomic<bool> home_assets_busy_{false};
+    std::atomic<bool> home_configuring_{false};
+    std::atomic<bool> home_menu_open_{false};
+    std::atomic<bool> home_disconnect_pending_{false};
+    std::atomic<uint32_t> home_network_epoch_{1};
+    std::atomic<uint32_t> home_command_generation_{0};
+    std::atomic<uint32_t> conversation_intent_{0};
+    std::atomic<uint32_t> protocol_callback_epoch_{1};
+    std::atomic<bool> conversation_events_enabled_{false};
+    std::atomic<uint64_t> accepted_channel_token_{1};
+    std::mutex audio_receive_mutex_;
+    bool home_async_busy_ = false;
+    bool home_pending_conversation_ = false;
+    std::string home_pending_wake_;
+    bool home_assets_attempted_ = false;
+    bool home_preserve_story_on_cancel_ = false;
+    int home_menu_story_items_ = 0;
+    std::string home_reason_;
+    std::string last_error_message_;
+    int start_command_calls = 0;
+    int start_conversation_calls = 0;
+    int manual_offline_calls = 0;
+    int begin_waiting_calls = 0;
+    int configure_wake_calls = 0;
+    int home_retire_calls = 0;
+    int check_assets_calls = 0;
+    int stop_notification_calls = 0;
+    bool allow_conversation_ = true;
+
+    DeviceState GetDeviceState() const { return state_; }
+    void SetDeviceState(DeviceState s) { state_ = s; }
+    bool IsListeningPaused() const;
+    uint32_t ListeningPauseSequence() const;
+    uint32_t ConversationIntentSequence() const;
+    void PrimaryButtonPressed();
+    void HandlePrimaryButtonEvent();
+    void ToggleListeningPause();
+    bool ApplyPendingListeningPause();
+    void TriggerWakeWordCallback(const std::string& wake_word);
+    bool HomeAllowsConversation() const { return allow_conversation_; }
+    void BeginWaitingResponseTurn() { ++begin_waiting_calls; }
+    void EndWaitingResponseTurn() {}
+    void ConfigureWakeWordForListening() { ++configure_wake_calls; }
+    void HomeStartCommand() { ++start_command_calls; }
+    void HomeStartConversation(const std::string& = {}) { ++start_conversation_calls; }
+    void HomeSetManualOffline() {
+        ++manual_offline_calls;
+        home_policy_.ManualOffline();
+        home_online_ = false;
+        SetDeviceState(kDeviceStateOffline);
+    }
+    void HomeRetireProtocol() {
+        ++home_retire_calls;
+        protocol_.reset();
+    }
+    void HomeStartRecovery(bool = false) {}
+    void HomeShowOfflineFailure(const std::string&) {}
+    void CheckAssetsVersion() { ++check_assets_calls; }
+    void HandleToggleChatEvent() {}
+    void AbortSpeaking(AbortReason) {}
+    void StopNotification() { ++stop_notification_calls; }
+    void BeginWakeWordInvoke(const std::string&) {}
+    ListeningMode GetDefaultListeningMode() const { return kListeningModeAutoStop; }
+    void SetListeningMode(ListeningMode m) { listening_mode_ = m; }
+    void HideStartupWakeWordHint() {}
+    void Schedule(std::function<void()> fn) { fn(); }
+    void WakeWordInvoke(const std::string& wake_word);
+    void StartListeningAudio();
+    void HandleWakeWordDetectedEvent();
+    void HandleNetworkDisconnectedEvent();
+    bool CanEnterSleepMode();
+    void HomeRefreshStoryDisplay(bool notify_unplayable = false);
+    bool HomeTryLaunchPendingStory();
+    void HomeRestoreStandby();
+    void HomeOpenMenu();
+    void HomeShowMenu();
+    void HomeCancelInteraction();
+    bool HandleHomePrimaryButton();
+    void NetworkMenuPressed();
+    void HomeExecuteMenu();
+    void TickHomeOffline();
+    void HomeStartAssetUpdate();
+};
+
+void ResetAll(Application& app) {
+    HomeTfPlayer::GetInstance().Reset();
+    Settings::assets_download_url.clear();
+    g_run_home_work_calls = 0;
+    auto& board = Board::GetInstance();
+    board.display = Display{};
+    board.backlight = Backlight{};
+    board.connected = true;
+    board.network_stopped = false;
+    board.config_requests = 0;
+    board.config_result = true;
+    app.state_ = kDeviceStateIdle;
+    app.listening_paused_.store(false);
+    app.pause_requests_.store(0);
+    app.processed_pause_requests_.store(0);
+    app.primary_button_sequence_.store(0);
+    app.event_bits_ = 0;
+    app.pending_listening_start_ = false;
+    app.audio_service_ = AudioService{};
+    app.notify_player_ = NotifyPlayer{};
+    app.protocol_ = std::make_shared<Protocol>();
+    app.home_policy_ = HomeOfflinePolicy{};
+    app.home_policy_.AllowNetwork(g_now_ms);
+    app.home_policy_.RecoverySucceeded();
+    assert(app.home_policy_.ApplyRecovery());
+    app.home_online_ = true;
+    app.home_assets_busy_ = false;
+    app.home_assets_attempted_ = false;
+    app.home_configuring_ = false;
+    app.home_menu_open_ = false;
+    app.home_disconnect_pending_ = false;
+    app.home_async_busy_ = false;
+    app.home_pending_conversation_ = false;
+    app.home_pending_wake_.clear();
+    app.home_preserve_story_on_cancel_ = false;
+    app.home_menu_story_items_ = 0;
+    app.home_reason_.clear();
+    app.start_command_calls = 0;
+    app.start_conversation_calls = 0;
+    app.manual_offline_calls = 0;
+    app.begin_waiting_calls = 0;
+    app.home_retire_calls = 0;
+    app.check_assets_calls = 0;
+    app.stop_notification_calls = 0;
+}
+'''
+
+STORY_INTEGRATION_CHECKS = r'''
+int main() {
+    Application app;
+    auto& player = HomeTfPlayer::GetInstance();
+    auto& board = Board::GetInstance();
+
+    // 1. StartListeningAudio post-TTS handoff: never calls SendStartListening, preserves pending play through HomeCancelInteraction
+    ResetAll(app);
+    app.state_ = kDeviceStateListening;
+    player.pending_play = true;
+    auto old_proto = app.protocol_;
+    app.StartListeningAudio();
+    assert(old_proto->start_listening == 0);
+    assert(!app.audio_service_.voice);
+    assert(app.home_retire_calls == 1);
+    assert(player.stop_reasons.empty());
+    assert(player.commit_calls == 1 && player.playing);
+    assert(app.state_ == kDeviceStateIdle);
+
+    // 2. TickHomeOffline 5s no-TTS timeout fallback (deferred while Speaking OR audio still draining)
+    ResetAll(app);
+    app.state_ = kDeviceStateSpeaking;
+    player.pending_play = true;
+    player.pending_timed_out = true;
+    app.TickHomeOffline();
+    assert(player.commit_calls == 0 && !player.playing);
+    app.state_ = kDeviceStateListening;
+    app.audio_service_.playback_idle = false;
+    app.TickHomeOffline();
+    assert(player.commit_calls == 0 && !player.playing);
+    app.audio_service_.playback_idle = true;
+    app.TickHomeOffline();
+    assert(player.commit_calls == 1 && player.playing);
+    assert(app.state_ == kDeviceStateIdle);
+
+    // 3. Real HOME_OFFLINE on_wake_word_detected callback stops story with HomeTfStopReason::Wake
+    //    even while home_async_busy_==true or offline, and ignores when paused.
+    ResetAll(app);
+    player.playing = true;
+    app.home_async_busy_ = true;
+    app.TriggerWakeWordCallback("你好小妹妹");
+    assert(player.stop_reasons.size() == 1 && player.stop_reasons[0] == HomeTfStopReason::Wake);
+    assert(!player.playing && app.start_conversation_calls == 1);
+
+    ResetAll(app);
+    player.playing = true;
+    app.allow_conversation_ = false;
+    app.TriggerWakeWordCallback("你好小妹妹");
+    assert(player.stop_reasons.size() == 1 && player.stop_reasons[0] == HomeTfStopReason::Wake);
+    assert(!player.playing && app.start_command_calls == 1);
+
+    ResetAll(app);
+    player.playing = true;
+    app.ToggleListeningPause();
+    assert(app.ApplyPendingListeningPause());
+    app.TriggerWakeWordCallback("你好小妹妹");
+    assert(player.stop_reasons.empty() && player.playing);
+
+    // 4. Double-click BOOT pause preserves story without ResetDecoder/StopNotification,
+    //    then real PrimaryButtonPressed -> HandlePrimaryButtonEvent stops story while remaining paused.
+    ResetAll(app);
+    player.playing = true;
+    app.ToggleListeningPause();
+    assert(app.ApplyPendingListeningPause());
+    assert(app.IsListeningPaused());
+    assert(player.playing && player.stop_reasons.empty());
+    assert(app.audio_service_.story_decoder_resets == 0);
+    assert(app.stop_notification_calls == 0);
+    assert(board.display.status == "正在讲故事 1/3");
+    app.event_bits_ = 0;
+    app.PrimaryButtonPressed();
+    assert((app.event_bits_ & MAIN_EVENT_PRIMARY_BUTTON) != 0);
+    app.HandlePrimaryButtonEvent();
+    assert(player.stop_reasons.size() == 1 && player.stop_reasons[0] == HomeTfStopReason::Boot);
+    assert(!player.playing && app.IsListeningPaused());
+    assert(board.display.status == Lang::Strings::LISTENING_PAUSED);
+
+    // 5. Standby menu shows "听故事" when local tracks > 0, hidden when USB busy or 0 tracks
+    ResetAll(app);
+    app.NetworkMenuPressed();
+    assert(board.display.menu_items.size() == 4);
+    assert(board.display.menu_items[0] == "听故事");
+    app.home_policy_.Select(0);
+    app.HomeExecuteMenu();
+    assert(player.start_menu_resume_calls == 1 && player.playing);
+    assert(board.display.status == "正在讲故事 1/3");
+    assert(board.display.chat_msg == "小猪佩奇01");
+
+    ResetAll(app);
+    player.storage = HomeTfStorageState::UsbBusy;
+    app.NetworkMenuPressed();
+    assert(board.display.menu_items.size() == 3);
+    assert(board.display.menu_items[0] == "离线使用");
+
+    // 6. 6-row menu during playback in AutoOffline: pause, Back resume, Next, Stop, network item stops story first
+    ResetAll(app);
+    app.home_policy_.AllowNetwork(g_now_ms);
+    app.home_online_ = false;
+    app.state_ = kDeviceStateOffline;
+    player.playing = true;
+    app.NetworkMenuPressed();
+    assert(player.pause_for_menu_calls == 1 && player.menu_paused);
+    assert(board.display.menu_items.size() == 6);
+    assert(board.display.menu_items[0] == "下一集");
+    assert(board.display.menu_items[1] == "停止故事");
+    assert(board.display.menu_items[5] == "返回");
+    // Choose Back -> resumes playback and restores story UI
+    app.home_policy_.Select(5);
+    app.HomeExecuteMenu();
+    assert(player.resume_from_menu_calls == 1 && !player.menu_paused && player.playing);
+    assert(board.display.status == "正在讲故事 1/3");
+
+    // Choose Next -> NextFromMenu without Stop
+    app.NetworkMenuPressed();
+    app.home_policy_.Select(0);
+    app.HomeExecuteMenu();
+    assert(player.next_from_menu_calls == 1 && player.stop_reasons.empty() && player.playing);
+    assert(board.display.chat_msg == "小猪佩奇02");
+
+    // Choose "保持离线" (index 3) -> stops story first, then sets manual offline
+    app.NetworkMenuPressed();
+    app.home_policy_.Select(3);
+    app.HomeExecuteMenu();
+    assert(player.stop_reasons.size() == 1 && player.stop_reasons[0] == HomeTfStopReason::Menu);
+    assert(!player.playing && app.manual_offline_calls == 1);
+
+    // 7. Wi-Fi disconnect during playback preserves story & keeps open menu synced
+    ResetAll(app);
+    player.playing = true;
+    app.NetworkMenuPressed();
+    assert(board.display.menu_items.size() == 5);  // 2 story + 3 online
+    board.connected = false;
+    app.home_disconnect_pending_ = true;
+    app.HandleNetworkDisconnectedEvent();
+    assert(player.stop_reasons.empty() && player.playing);
+    assert(app.home_menu_story_items_ == 2);
+    assert(app.home_policy_.MenuSize() == 6);  // 2 story + 4 AutoOffline
+    assert(board.display.menu_items.size() == 6);
+    assert(board.display.menu_items[0] == "下一集");
+
+    // Wi-Fi disconnect while playing with menu closed preserves story without ResetDecoder/StopNotification
+    ResetAll(app);
+    player.playing = true;
+    board.connected = false;
+    app.home_disconnect_pending_ = true;
+    app.HandleNetworkDisconnectedEvent();
+    assert(player.stop_reasons.empty() && player.playing);
+    assert(app.audio_service_.story_decoder_resets == 0);
+    assert(app.stop_notification_calls == 0);
+    assert(app.state_ == kDeviceStateOffline);
+    assert(board.display.status == "正在讲故事 1/3");
+
+    // 8. CanEnterSleepMode is false while playing or pending, true when idle & channel closed
+    ResetAll(app);
+    app.protocol_->opened = false;
+    player.playing = true;
+    assert(!app.CanEnterSleepMode());
+    player.playing = false;
+    player.pending_play = true;
+    assert(!app.CanEnterSleepMode());
+    player.pending_play = false;
+    app.state_ = kDeviceStateIdle;
+    assert(app.CanEnterSleepMode());
+
+    // 9. HomeStartAssetUpdate stops story with Upgrade reason
+    ResetAll(app);
+    Settings::assets_download_url = "https://example.invalid/assets.bin";
+    player.playing = true;
+    app.HomeStartAssetUpdate();
+    assert(player.stop_reasons.size() == 1 && player.stop_reasons[0] == HomeTfStopReason::Upgrade);
+    assert(g_run_home_work_calls == 1);
+
+    // 10. HomeRefreshStoryDisplay(true) notifies unplayable and restores standby
+    ResetAll(app);
+    app.HomeRefreshStoryDisplay(true);
+    assert(board.display.notification == "故事文件无法播放");
+
+    // 11. HomeRefreshStoryDisplay(false) during active Listening/Speaking never clobbers online turn
+    ResetAll(app);
+    app.state_ = kDeviceStateListening;
+    app.audio_service_.voice = true;
+    board.display.status = Lang::Strings::LISTENING;
+    app.HomeRefreshStoryDisplay(false);
+    assert(app.audio_service_.voice);
+    assert(board.display.status == Lang::Strings::LISTENING);
+
+    return 0;
+}
+'''
+
+
+class HomeTfStoryApplicationTests(unittest.TestCase):
+    def test_tf_story_application_integration_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            source = path / "story_app_integration.cc"
+            app_src = (ROOT / "main/application.cc").read_text(encoding="utf-8")
+            wake_cb = definition(app_src, "callbacks.on_wake_word_detected =")
+            wake_wrapper = (
+                "void Application::TriggerWakeWordCallback(const std::string& wake_word) {\n"
+                "    struct { std::function<void(const std::string&)> on_wake_word_detected; } callbacks;\n"
+                + wake_cb
+                + ";\n    callbacks.on_wake_word_detected(wake_word);\n}\n"
+            )
+            source.write_text(
+                STORY_INTEGRATION_HARNESS
+                + production(
+                    "main/application_home.cc",
+                    "void Application::HomeRestoreStandby()",
+                    "void Application::HomeOpenMenu()",
+                    "void Application::HomeShowMenu()",
+                    "void Application::HomeCancelInteraction()",
+                    "bool Application::HandleHomePrimaryButton()",
+                    "void Application::NetworkMenuPressed()",
+                    "void Application::HomeExecuteMenu()",
+                    "void Application::TickHomeOffline()",
+                    "void Application::HomeStartAssetUpdate()",
+                )
+                + production(
+                    "main/application.cc",
+                    "void Application::HandleNetworkDisconnectedEvent()",
+                    "void Application::PrimaryButtonPressed()",
+                    "void Application::HandlePrimaryButtonEvent()",
+                    "bool Application::IsListeningPaused() const",
+                    "uint32_t Application::ListeningPauseSequence() const",
+                    "uint32_t Application::ConversationIntentSequence() const",
+                    "void Application::ToggleListeningPause()",
+                    "bool Application::ApplyPendingListeningPause()",
+                    "void Application::HandleWakeWordDetectedEvent()",
+                    "void Application::StartListeningAudio()",
+                    "bool Application::CanEnterSleepMode()",
+                    "void Application::HomeRefreshStoryDisplay(bool notify_unplayable)",
+                    "bool Application::HomeTryLaunchPendingStory()",
+                )
+                + wake_wrapper
+                + STORY_INTEGRATION_CHECKS,
+                encoding="utf-8",
+            )
+            binary = path / "story_app_integration"
+            compiled = subprocess.run(
+                compiler_command()
+                + [
+                    "-std=c++20",
+                    "-pthread",
+                    "-fsanitize=undefined",
+                    "-fno-sanitize-recover=undefined",
+                    "-DCONFIG_WAVESHARE_1_85C_HOME=1",
+                    "-DCONFIG_WAVESHARE_1_85C_HOME_OFFLINE=1",
+                    "-DCONFIG_WAVESHARE_1_85C_HOME_USB_MSC=1",
+                    "-DCONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS=0",
+                    "-DCONFIG_WAVESHARE_1_85C_HOME_NETWORK_ALERTS=0",
+                    "-I",
+                    str(ROOT),
+                    str(source),
+                    "-o",
+                    str(binary),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+            if compiled.returncode:
+                raise AssertionError(compiled.stdout + compiled.stderr)
+            executed = subprocess.run(
+                [str(binary)], capture_output=True, text=True, timeout=10
+            )
+            self.assertEqual(executed.returncode, 0, executed.stdout + executed.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

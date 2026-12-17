@@ -54,7 +54,7 @@ if(CONFIG_HOME_LOCAL_LOGS)
 endif()
 
 if(CONFIG_WAVESHARE_1_85C_HOME_USB_MSC)
-    list(APPEND SOURCES "home_usb_cdc.cc")
+    list(APPEND SOURCES "home_usb_cdc.cc" "home_tf_player.cc")
 endif()
 
 if(CONFIG_WAVESHARE_1_85C_HOME_LOCAL_ALERTS)

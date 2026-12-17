@@ -241,6 +241,7 @@ void AudioService::Stop() {
     DiagnoseConversationCancel("service_stop");
 #endif
     CancelLocalSound();
+    CancelExternalPlayback(0);
     ResetCapture();
     xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
                                          AS_EVENT_AUDIO_PROCESSOR_RUNNING);
@@ -496,6 +497,45 @@ void AudioService::AudioOutputTask() {
             }
             lock.lock();
             FinishLocalSoundPacketLocked(task.local_sound_generation, written);
+            output_in_flight_ = false;
+            if (written) {
+                last_output_time_ = std::chrono::steady_clock::now();
+                ++debug_statistics_.playback_count;
+            }
+            const bool notify_drained = MarkPlaybackDrainedLocked();
+            audio_queue_cv_.notify_all();
+            lock.unlock();
+            if (notify_drained && callbacks_.on_playback_drained) {
+                callbacks_.on_playback_drained();
+            }
+            continue;
+        }
+
+        if (task.external_playback_generation != 0) {
+            lock.lock();
+            bool current = !service_stopped_.load() && !asset_update_prepared_.load() &&
+                           task.external_playback_generation ==
+                               external_playback_active_generation_.load();
+            lock.unlock();
+            bool written = false;
+            if (current) {
+                if (!codec_->output_enabled()) {
+                    esp_timer_stop(audio_power_timer_);
+                    esp_timer_start_periodic(audio_power_timer_,
+                                             AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
+                    codec_->EnableOutput(true);
+                }
+                lock.lock();
+                current = !service_stopped_.load() && !asset_update_prepared_.load() &&
+                          task.external_playback_generation ==
+                              external_playback_active_generation_.load();
+                lock.unlock();
+                if (current) {
+                    codec_->OutputData(task.pcm);
+                    written = true;
+                }
+            }
+            lock.lock();
             output_in_flight_ = false;
             if (written) {
                 last_output_time_ = std::chrono::steady_clock::now();
@@ -1349,6 +1389,83 @@ void AudioService::RemoveLocalSoundPacketsLocked(uint32_t generation) {
     audio_queue_cv_.notify_all();
 }
 
+void AudioService::RemoveExternalPlaybackTasksLocked(uint32_t generation) {
+    for (size_t remaining = audio_playback_queue_.size(); remaining > 0; --remaining) {
+        auto task = std::move(audio_playback_queue_.front());
+        audio_playback_queue_.pop_front();
+        const bool match = task.external_playback_generation != 0 &&
+                           (generation == 0 || task.external_playback_generation == generation);
+        if (!match) {
+            audio_playback_queue_.push_back(std::move(task));
+        }
+    }
+    audio_queue_cv_.notify_all();
+}
+
+uint32_t AudioService::BeginExternalPlayback() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    if (service_stopped_.load() || asset_update_prepared_.load()) {
+        return 0;
+    }
+    if (++external_playback_next_generation_ == 0) {
+        ++external_playback_next_generation_;
+    }
+    external_playback_active_generation_.store(external_playback_next_generation_);
+    audio_queue_cv_.notify_all();
+    return external_playback_next_generation_;
+}
+
+bool AudioService::PushExternalPlaybackPcm(uint32_t external_generation, std::vector<int16_t>&& pcm,
+                                           uint32_t timeout_ms) {
+    if (external_generation == 0 || pcm.empty()) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+    auto can_proceed = [this, external_generation]() {
+        return service_stopped_.load() || asset_update_prepared_.load() ||
+               external_playback_active_generation_.load() != external_generation ||
+               audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE;
+    };
+    if (!audio_queue_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), can_proceed)) {
+        return false;
+    }
+    if (service_stopped_.load() || asset_update_prepared_.load() ||
+        external_playback_active_generation_.load() != external_generation ||
+        audio_playback_queue_.size() >= MAX_PLAYBACK_TASKS_IN_QUEUE) {
+        return false;
+    }
+    AudioTask task;
+    task.type = kAudioTaskTypeDecodeToPlaybackQueue;
+    task.pcm = std::move(pcm);
+    task.external_playback_generation = external_generation;
+    task.playback_generation = playback_generation_;
+    audio_playback_queue_.push_back(std::move(task));
+    playback_drained_notified_ = false;
+    audio_queue_cv_.notify_all();
+    return true;
+}
+
+void AudioService::CancelExternalPlayback(uint32_t external_generation) {
+    bool notify_drained = false;
+    {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        const uint32_t active = external_playback_active_generation_.load();
+        if (external_generation == 0 || external_generation == active) {
+            external_playback_active_generation_.store(0);
+        }
+        RemoveExternalPlaybackTasksLocked(external_generation);
+        notify_drained = MarkPlaybackDrainedLocked();
+        audio_queue_cv_.notify_all();
+    }
+    if (notify_drained && callbacks_.on_playback_drained) {
+        callbacks_.on_playback_drained();
+    }
+}
+
+bool AudioService::IsExternalPlaybackActive() const {
+    return external_playback_active_generation_.load() != 0;
+}
+
 void AudioService::LocalSoundTask() {
     while (true) {
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
@@ -1483,6 +1600,7 @@ void AudioService::ResetDecoder() {
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         CancelLocalSound();
+        external_playback_active_generation_.store(0);
         ++playback_generation_;
 #if CONFIG_HOME_LOCAL_LOGS
         conversation_diagnostics_.Reset(playback_generation_);

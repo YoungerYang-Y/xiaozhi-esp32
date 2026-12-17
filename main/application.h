@@ -119,6 +119,9 @@ public:
                !IsListeningPaused();
     }
 #endif
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    void HomeRefreshStoryDisplay(bool notify_unplayable = false);
+#endif
     void ToggleListeningPause();
     bool IsListeningPaused() const;
     bool HasConnectionAlert() const {
@@ -210,6 +213,14 @@ private:
     void HomeStartAssetUpdate();
     bool HomeAllowsConversation() const;
     void HomeProtocolFailure(uint32_t epoch, const Protocol::HealthEvent& event);
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    void HomeOpenMenu();
+#endif
+#endif
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    bool HomeTryLaunchPendingStory();
+    bool home_preserve_story_on_cancel_ = false;
+    int home_menu_story_items_ = 0;
 #endif
     Application();
     ~Application();

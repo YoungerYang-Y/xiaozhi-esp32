@@ -52,6 +52,26 @@ int main() {
     p.RecoverySucceeded();
     assert(!p.ApplyRecovery());
     assert(p.mode() == HomeOfflinePolicy::Mode::ManualOffline);
+
+    // Dynamic prepended story items (1 and 2 extra rows) and CloseMenu reset.
+    p.OpenMenu(1);
+    assert(p.MenuOpen() && p.MenuSize() == 4);
+    assert(p.Selected() == 3);
+    p.NextMenuItem();
+    assert(p.Selected() == 0);
+    p.CloseMenu();
+    assert(!p.MenuOpen() && p.MenuSize() == 3);
+
+    p.AllowNetwork(5000);
+    p.OpenMenu(2);
+    assert(p.MenuOpen() && p.MenuSize() == 6);
+    assert(p.Selected() == 5);
+    p.Select(0);
+    assert(p.Selected() == 0);
+    p.Select(5);
+    assert(p.Selected() == 5);
+    p.CloseMenu();
+    assert(p.MenuSize() == 4);
 }
 ''')
             binary = Path(tmp) / "policy"

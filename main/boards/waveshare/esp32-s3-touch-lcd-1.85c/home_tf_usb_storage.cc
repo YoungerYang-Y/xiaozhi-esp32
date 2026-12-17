@@ -13,6 +13,7 @@
 
 #include "config.h"
 #include "esp_private/usb_phy.h"
+#include "home_tf_player.h"
 #include "home_usb_cdc.h"
 #include "soc/rtc_cntl_reg.h"
 #include "tinyusb_default_config.h"
@@ -76,6 +77,13 @@ void HomeTfUsbStorage::OnMscStorageEvent(tinyusb_msc_storage_handle_t /*handle*/
         return;
     }
     switch (event->id) {
+        case TINYUSB_MSC_EVENT_MOUNT_START:
+            // tinyusb_msc.c emits MOUNT_START before updating storage->mount_point;
+            // MOUNT_APP here means /sdcard is about to be unmounted for USB host access.
+            if (event->mount_point == TINYUSB_MSC_STORAGE_MOUNT_APP) {
+                HomeTfPlayer::GetInstance().OnBeforeStorageUnmount();
+            }
+            break;
         case TINYUSB_MSC_EVENT_MOUNT_COMPLETE:
             if (event->mount_point == TINYUSB_MSC_STORAGE_MOUNT_APP) {
                 self->mounted_to_app_.store(true);
@@ -83,9 +91,11 @@ void HomeTfUsbStorage::OnMscStorageEvent(tinyusb_msc_storage_handle_t /*handle*/
                 if (!self->self_changing_mount_.load() && tud_mounted() && !tud_suspended()) {
                     self->host_ejected_pending_.store(true);
                 }
+                HomeTfPlayer::GetInstance().OnStorageMountedLocal(HOME_TF_MOUNT_POINT);
             } else {
                 self->mounted_to_app_.store(false);
                 self->exposed_to_usb_.store(true);
+                HomeTfPlayer::GetInstance().OnStorageUsbExposed();
             }
             if (self->task_) {
                 xTaskNotifyGive(self->task_);
@@ -93,9 +103,12 @@ void HomeTfUsbStorage::OnMscStorageEvent(tinyusb_msc_storage_handle_t /*handle*/
             break;
         case TINYUSB_MSC_EVENT_FORMAT_REQUIRED:
             self->format_required_seen_.store(true);
+            HomeTfPlayer::GetInstance().OnStorageAbsent();
             ESP_LOGW(kTag, "TF card local FatFS mount requires FAT32 (do_not_format preserved)");
             break;
         case TINYUSB_MSC_EVENT_MOUNT_FAILED:
+        case TINYUSB_MSC_EVENT_FORMAT_FAILED:
+            HomeTfPlayer::GetInstance().OnStorageAbsent();
             ESP_LOGW(kTag, "TF card mount/unmount operation reported failure");
             break;
         default:
@@ -217,6 +230,7 @@ void HomeTfUsbStorage::EnterRomDownloadBoot() {
     vTaskDelay(pdMS_TO_TICKS(60));
 
     HomeUsbCdc::GetInstance().StopConsole();
+    HomeTfPlayer::GetInstance().OnBeforeStorageUnmount();
     if (storage_hdl_) {
         tinyusb_msc_delete_storage(storage_hdl_);
         storage_hdl_ = nullptr;
@@ -260,8 +274,14 @@ void HomeTfUsbStorage::Run() {
         err = tinyusb_msc_new_storage_sdmmc(&storage_cfg, &storage_hdl_);
         if (err == ESP_OK) {
             card_present_.store(true);
-            mounted_to_app_.store(true);
-            exposed_to_usb_.store(false);
+            if (format_required_seen_.load()) {
+                mounted_to_app_.store(false);
+                exposed_to_usb_.store(false);
+                HomeTfPlayer::GetInstance().OnStorageAbsent();
+            } else {
+                mounted_to_app_.store(true);
+                exposed_to_usb_.store(false);
+            }
             policy_.OnCardInitialized(true);
             ESP_LOGI(kTag, "TF storage registered at %s (%" PRIu64 " MB)", HOME_TF_MOUNT_POINT,
                      capacity_mb_.load());
@@ -269,9 +289,11 @@ void HomeTfUsbStorage::Run() {
             ESP_LOGW(kTag, "tinyusb_msc_new_storage_sdmmc failed: %s", esp_err_to_name(err));
             storage_hdl_ = nullptr;
             policy_.OnCardInitialized(false);
+            HomeTfPlayer::GetInstance().OnStorageAbsent();
         }
     } else {
         policy_.OnCardInitialized(false);
+        HomeTfPlayer::GetInstance().OnStorageAbsent();
     }
 
     // Always install TinyUSB + CDC even when no TF card is inserted so serial logs,

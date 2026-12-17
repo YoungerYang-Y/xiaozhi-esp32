@@ -10,6 +10,9 @@
 #if CONFIG_HOME_LOCAL_LOGS
 #include "home_local_log.h"
 #endif
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+#include "home_tf_player.h"
+#endif
 
 #include <esp_log.h>
 
@@ -250,10 +253,17 @@ void Application::RefreshConnectionStatus() {
     }
     const auto state = GetDeviceState();
     auto* display = Board::GetInstance().GetDisplay();
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC
+    const bool story_ui_active =
+        HomeTfPlayer::GetInstance().IsPlaying() && !HomeTfPlayer::GetInstance().IsMenuPaused();
+#else
+    constexpr bool story_ui_active = false;
+#endif
     if (message != nullptr) {
         last_error_message_ = message;
         connection_display_message_ = message;
-        if (state == kDeviceStateIdle || state == kDeviceStateActivating || IsListeningPaused()) {
+        if (!story_ui_active &&
+            (state == kDeviceStateIdle || state == kDeviceStateActivating || IsListeningPaused())) {
             display->SetStatus(IsListeningPaused() ? Lang::Strings::LISTENING_PAUSED : message);
             if (state != kDeviceStateActivating || !activation_guidance_pending_.load()) {
                 display->SetChatMessage("system", message);
@@ -265,7 +275,7 @@ void Application::RefreshConnectionStatus() {
             last_error_message_.clear();
         }
         connection_display_message_.clear();
-        if (state == kDeviceStateIdle) {
+        if (!story_ui_active && state == kDeviceStateIdle) {
             display->SetStatus(IsListeningPaused() ? Lang::Strings::LISTENING_PAUSED
                                                    : Lang::Strings::STANDBY);
         } else if (state == kDeviceStateActivating) {
@@ -289,6 +299,24 @@ bool Application::TryStartPendingLocalPrompt(bool before_listening) {
     idle_gap = idle_gap || (!before_listening && state == kDeviceStateOffline);
     if (home_assets_busy_.load() || home_configuring_.load() || home_menu_open_.load()) {
         return false;
+    }
+#endif
+#if CONFIG_WAVESHARE_1_85C_HOME_USB_MSC && CONFIG_WAVESHARE_1_85C_HOME_LOW_BATTERY_ALERTS
+    if (!before_listening && idle_gap && state != kDeviceStateActivating &&
+        !audio_service_.IsLocalSoundBusy() && !audio_service_.IsVoiceDetected() &&
+        !notify_player_.IsBusy() && NowMs() >= local_prompt_retry_after_ms_ &&
+        HomeTfPlayer::GetInstance().IsPlaying()) {
+        auto& preempt_board = Board::GetInstance();
+        if (InitializeLowBatteryReminder()) {
+            low_battery_reminder_.Observe(preempt_board.GetBatteryStatus());
+            PersistLowBatteryReminder();
+        }
+        auto* preempt_codec = preempt_board.GetAudioCodec();
+        if (low_battery_store_loaded_ && low_battery_reminder_.PendingEpisode() != 0 &&
+            preempt_codec != nullptr && preempt_codec->GetOutputVolumeStatus().volume > 0) {
+            HomeTfPlayer::GetInstance().Stop(HomeTfStopReason::Alert);
+            HomeRefreshStoryDisplay(false);
+        }
     }
 #endif
     if ((!listening_gap && !idle_gap) || !audio_service_.IsPlaybackIdle() ||
